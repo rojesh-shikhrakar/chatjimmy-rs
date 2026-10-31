@@ -1,61 +1,74 @@
-use std::io::Write;
+use std::io::{self, Write};
 
-use chatjimmy::{ChatRequest, Chunk, Client, Message, Stats};
+use chatjimmy::{Chunk, Client, Stats};
 use futures::StreamExt;
 
-pub struct Opts<'a> {
-    pub model: &'a str,
-    pub system: &'a str,
-    pub top_k: u32,
+use crate::Defaults;
+
+pub struct Opts {
     pub stream: bool,
     pub stats: bool,
 }
 
+/// Why printing stopped early.
+enum Abort {
+    /// The reader closed stdout (e.g. `| head`): stop quietly.
+    PipeClosed,
+    Failed(String),
+}
+
+impl From<io::Error> for Abort {
+    fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            Abort::PipeClosed
+        } else {
+            Abort::Failed(e.to_string())
+        }
+    }
+}
+
+impl From<chatjimmy::Error> for Abort {
+    fn from(e: chatjimmy::Error) -> Self {
+        Abort::Failed(e.to_string())
+    }
+}
+
 /// Prints the reply to stdout (all at once, or as it arrives with `stream`), then a newline.
-pub async fn run(client: &Client, prompt: &str, o: &Opts<'_>) -> Result<(), String> {
-    let req = ChatRequest::new([Message::user(prompt)])
-        .model(o.model)
-        .system_prompt(o.system)
-        .top_k(o.top_k);
+pub async fn run(client: &Client, prompt: &str, d: &Defaults, o: &Opts) -> Result<(), String> {
+    match print_reply(client, prompt, d, o).await {
+        Ok(()) | Err(Abort::PipeClosed) => Ok(()),
+        Err(Abort::Failed(msg)) => Err(msg),
+    }
+}
+
+async fn print_reply(client: &Client, prompt: &str, d: &Defaults, o: &Opts) -> Result<(), Abort> {
+    let req = d.request(prompt);
     let stats = if o.stream {
-        let mut stream = client.chat_stream(req).await.map_err(|e| e.to_string())?;
+        let mut stream = client.chat_stream(req).await?;
         let mut stats = None;
         while let Some(chunk) = stream.next().await {
-            match chunk.map_err(|e| e.to_string())? {
-                Chunk::Text(t) => {
-                    if !emit(&t)? {
-                        return Ok(()); // reader gone: stop downloading
-                    }
-                }
+            match chunk? {
+                Chunk::Text(t) => emit(&t)?,
                 Chunk::Done(s) => stats = Some(s),
             }
         }
         stats
     } else {
-        let r = client.chat(req).await.map_err(|e| e.to_string())?;
-        if !emit(&r.text)? {
-            return Ok(());
-        }
+        let r = client.chat(req).await?;
+        emit(&r.text)?;
         r.stats
     };
-    if !emit("\n")? {
-        return Ok(());
-    }
+    emit("\n")?;
     if let (true, Some(s)) = (o.stats, stats) {
         print_stats(&s);
     }
     Ok(())
 }
 
-/// Writes to stdout. `Ok(false)` means the reader closed the pipe (stop quietly); other write
-/// errors are real failures.
-fn emit(text: &str) -> Result<bool, String> {
-    let mut out = std::io::stdout();
-    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
-        Err(e) => Err(e.to_string()),
-    }
+fn emit(text: &str) -> io::Result<()> {
+    let mut out = io::stdout();
+    out.write_all(text.as_bytes())?;
+    out.flush()
 }
 
 fn print_stats(s: &Stats) {

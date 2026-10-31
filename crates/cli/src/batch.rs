@@ -1,15 +1,10 @@
 use std::io::Write;
 
-use chatjimmy::{ChatRequest, Client, Message, Stats};
+use chatjimmy::{ChatRequest, Client, Stats};
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
 
-/// Shared options; per-line JSON fields override them.
-pub struct Defaults {
-    pub model: String,
-    pub system_prompt: String,
-    pub top_k: u32,
-}
+use crate::Defaults;
 
 /// A line is a request if it is a JSON object with a `prompt` key; otherwise it is a plain prompt.
 /// Returns the request and its optional `id` (a string or number, echoed unchanged). `Err` carries
@@ -21,7 +16,7 @@ pub fn parse_line(
     let line = line.trim_end_matches('\r');
     let obj = match serde_json::from_str::<Value>(line) {
         Ok(Value::Object(o)) if o.contains_key("prompt") => o,
-        _ => return Ok((request(line, &d.model, &d.system_prompt, d.top_k), None)),
+        _ => return Ok((d.request(line), None)),
     };
     let id = match obj.get("id") {
         None => None,
@@ -34,6 +29,8 @@ pub fn parse_line(
     }
 }
 
+const KNOWN_KEYS: [&str; 5] = ["prompt", "id", "model", "system_prompt", "top_k"];
+
 fn request_from(obj: &Map<String, Value>, d: &Defaults) -> Result<ChatRequest, String> {
     let str_field = |key: &str| -> Result<Option<String>, String> {
         match obj.get(key) {
@@ -42,21 +39,22 @@ fn request_from(obj: &Map<String, Value>, d: &Defaults) -> Result<ChatRequest, S
             Some(_) => Err(format!("`{key}` must be a string")),
         }
     };
+    for key in obj.keys().filter(|k| !KNOWN_KEYS.contains(&k.as_str())) {
+        eprintln!("chatjimmy: warning: ignoring unknown key `{key}` in batch request");
+    }
     let prompt = str_field("prompt")?.expect("key checked by caller");
-    let top_k = match obj.get("top_k") {
-        None => d.top_k,
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or("`top_k` must be a non-negative integer")?,
-    };
-    let model = str_field("model")?.unwrap_or_else(|| d.model.clone());
-    let system = str_field("system_prompt")?.unwrap_or_else(|| d.system_prompt.clone());
-    Ok(request(&prompt, &model, &system, top_k))
-}
-
-fn request(prompt: &str, model: &str, system: &str, top_k: u32) -> ChatRequest {
-    ChatRequest::new([Message::user(prompt)]).model(model).system_prompt(system).top_k(top_k)
+    let mut req = d.request(&prompt);
+    if let Some(v) = obj.get("top_k") {
+        let top_k = v.as_u64().and_then(|n| u32::try_from(n).ok());
+        req = req.top_k(top_k.ok_or("`top_k` must be a non-negative integer")?);
+    }
+    if let Some(model) = str_field("model")? {
+        req = req.model(&model);
+    }
+    if let Some(system) = str_field("system_prompt")? {
+        req = req.system_prompt(&system);
+    }
+    Ok(req)
 }
 
 /// One JSONL output line.
@@ -107,21 +105,15 @@ pub async fn run_batch(
     let mut all_ok = true;
     let mut reqs = Vec::new();
     let mut meta: Vec<(usize, Option<Value>)> = Vec::new(); // submission index -> (line index, id)
-    let mut index = 0;
-    for line in lines {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let i = index;
-        index += 1;
+    for (index, line) in lines.into_iter().filter(|l| !l.trim().is_empty()).enumerate() {
         match parse_line(&line, d) {
             Ok((req, id)) => {
                 reqs.push(req);
-                meta.push((i, id));
+                meta.push((index, id));
             }
             Err((id, error)) => {
                 all_ok = false;
-                write_record(out, &Record::Err { index: i, id, error })?;
+                write_record(out, &Record::Err { index, id, error })?;
             }
         }
     }
