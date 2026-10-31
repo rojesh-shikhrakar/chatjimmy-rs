@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use pyo3_async_runtimes::tokio::future_into_py;
 
 use crate::errors::to_py_err;
-use crate::stream::ChatStream;
+use crate::stream::{item_to_py, BatchStream, ChatStream};
 use crate::types::{ChatRequest, ChatResponse, HealthStatus, Model};
 
 /// Seconds as a float, validated so `Duration::from_secs_f64` can never panic.
@@ -16,6 +16,23 @@ fn seconds(name: &str, v: f64) -> PyResult<Duration> {
     } else {
         Err(PyValueError::new_err(format!("{name} must be a finite number >= 0")))
     }
+}
+
+/// Every item must be a `ChatRequest`; the error names the offending index.
+fn extract_requests(requests: &Bound<'_, PyAny>) -> PyResult<Vec<chatjimmy::ChatRequest>> {
+    let mut out = Vec::new();
+    for (i, item) in requests.try_iter()?.enumerate() {
+        let req: ChatRequest = item?
+            .extract()
+            .map_err(|_| PyTypeError::new_err(format!("requests[{i}] must be a ChatRequest")))?;
+        out.push(req.to_core());
+    }
+    Ok(out)
+}
+
+/// Non-positive values mean 1, as in the core.
+fn clamp(concurrency: i64) -> usize {
+    usize::try_from(concurrency).unwrap_or(0).max(1)
 }
 
 #[pyclass(frozen, module = "chatjimmy")]
@@ -65,6 +82,33 @@ impl Client {
     /// Plain method returning an async iterator; connects on the first `__anext__`.
     fn chat_stream(&self, request: ChatRequest) -> ChatStream {
         ChatStream::new(self.inner.clone(), request.to_core())
+    }
+
+    fn chat_many<'py>(
+        &self,
+        py: Python<'py>,
+        requests: &Bound<'py, PyAny>,
+        concurrency: i64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let reqs = extract_requests(requests)?;
+        let concurrency = clamp(concurrency);
+        future_into_py(py, async move {
+            let results = client.chat_many(reqs, concurrency).await;
+            Python::attach(|py| {
+                results.into_iter().map(|r| item_to_py(py, r)).collect::<PyResult<Vec<_>>>()
+            })
+        })
+    }
+
+    fn chat_many_stream(
+        &self,
+        requests: &Bound<'_, PyAny>,
+        concurrency: i64,
+    ) -> PyResult<BatchStream> {
+        let reqs = extract_requests(requests)?;
+        let stream = self.inner.chat_many_stream(reqs, clamp(concurrency));
+        Ok(BatchStream::new(Box::pin(stream)))
     }
 
     fn health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

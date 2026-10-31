@@ -77,3 +77,58 @@ impl ChatStream {
         self.stats.lock().unwrap().clone()
     }
 }
+
+type BatchItems = std::pin::Pin<
+    Box<dyn futures::Stream<Item = (usize, chatjimmy::Result<chatjimmy::ChatResponse>)> + Send>,
+>;
+
+/// Converts a batch result into a Python value: a `ChatResponse`, or the exception instance.
+pub fn item_to_py(
+    py: Python<'_>,
+    res: chatjimmy::Result<chatjimmy::ChatResponse>,
+) -> PyResult<Py<PyAny>> {
+    Ok(match res {
+        Ok(r) => Py::new(py, crate::types::ChatResponse::from(r))?.into_any(),
+        Err(e) => to_py_err(e).into_value(py).into_any(),
+    })
+}
+
+/// Async iterator of `(index, ChatResponse | ChatJimmyError)` in completion order.
+#[pyclass(module = "chatjimmy")]
+pub struct BatchStream {
+    items: Arc<tokio::sync::Mutex<Option<BatchItems>>>,
+}
+
+impl BatchStream {
+    pub fn new(items: BatchItems) -> Self {
+        Self { items: Arc::new(tokio::sync::Mutex::new(Some(items))) }
+    }
+}
+
+#[pymethods]
+impl BatchStream {
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let items = self.items.clone();
+        future_into_py(py, async move {
+            let mut guard = items.lock().await;
+            let next = match guard.as_mut() {
+                Some(s) => s.next().await,
+                None => None,
+            };
+            match next {
+                Some((i, res)) => Python::attach(|py| {
+                    let value = item_to_py(py, res)?;
+                    Ok::<_, PyErr>(Py::<PyAny>::from((i, value).into_pyobject(py)?.into_any()))
+                }),
+                None => {
+                    *guard = None;
+                    Err(PyStopAsyncIteration::new_err(()))
+                }
+            }
+        })
+    }
+}
