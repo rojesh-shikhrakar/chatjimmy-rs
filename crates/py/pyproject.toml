@@ -14,6 +14,7 @@ classifiers = ["Programming Language :: Rust", "Typing :: Typed"]
 python-source = "python"
 module-name = "chatjimmy._chatjimmy"
 features = ["pyo3/extension-module"]
+exclude = ["**/__pycache__/**"]
 
 [dependency-groups]
 dev = ["maturin>=1.5,<2", "pytest", "pytest-asyncio", "mypy"]

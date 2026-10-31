@@ -100,3 +100,18 @@ def test_client_reused_across_event_loops():
 
     assert asyncio.run(once()) == "hi"
     assert asyncio.run(once()) == "hi"
+
+
+async def test_calls_can_be_wrapped_in_create_task(mock):
+    mock.set_get("/api/health", '{"status":"ok","backend":"healthy"}')
+    mock.set_get("/api/models", '{"data":[]}')
+    c = client(mock)
+    tasks = [
+        asyncio.create_task(c.ask("x")),
+        asyncio.create_task(c.chat(req())),
+        asyncio.create_task(c.chat_many([req()], 1)),
+        asyncio.create_task(c.health()),
+        asyncio.create_task(c.models()),
+    ]
+    ask, chat, many, health, models = await asyncio.gather(*tasks)
+    assert (ask, chat.text, many[0].text, health.healthy, models) == ("hi", "hi", "hi", True, [])

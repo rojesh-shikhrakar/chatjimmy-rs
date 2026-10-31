@@ -3,7 +3,8 @@ use std::time::Duration;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
-use pyo3_async_runtimes::tokio::future_into_py;
+use pyo3::sync::PyOnceLock;
+use pyo3_async_runtimes::tokio::future_into_py as future;
 
 use crate::errors::to_py_err;
 use crate::stream::{item_to_py, BatchStream, ChatStream};
@@ -16,6 +17,23 @@ fn seconds(name: &str, v: f64) -> PyResult<Duration> {
     } else {
         Err(PyValueError::new_err(format!("{name} must be a finite number >= 0")))
     }
+}
+
+static WRAP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+/// Like `future_into_py`, but returns a coroutine, so `asyncio.create_task(client.ask(..))` works
+/// (it rejects plain futures). Cancelling the coroutine cancels the future and the Rust task.
+fn future_into_py<'py, F, T>(py: Python<'py>, fut: F) -> PyResult<Bound<'py, PyAny>>
+where
+    F: std::future::Future<Output = PyResult<T>> + Send + 'static,
+    T: for<'a> IntoPyObject<'a> + Send + 'static,
+{
+    let wrap = WRAP.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+        let code = c"async def wrap(fut):\n    return await fut\n";
+        let m = PyModule::from_code(py, code, c"_chatjimmy_wrap.py", c"_chatjimmy_wrap")?;
+        Ok(m.getattr("wrap")?.unbind())
+    })?;
+    wrap.bind(py).call1((future(py, fut)?,))
 }
 
 /// Every item must be a `ChatRequest`; the error names the offending index.
