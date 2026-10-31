@@ -3,7 +3,10 @@ use std::time::Duration;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use pyo3_async_runtimes::tokio::future_into_py;
+
 use crate::errors::to_py_err;
+use crate::types::{ChatRequest, ChatResponse, HealthStatus, Model};
 
 /// Seconds as a float, validated so `Duration::from_secs_f64` can never panic.
 fn seconds(name: &str, v: f64) -> PyResult<Duration> {
@@ -16,7 +19,6 @@ fn seconds(name: &str, v: f64) -> PyResult<Duration> {
 
 #[pyclass(frozen, module = "chatjimmy")]
 pub struct Client {
-    #[allow(dead_code)] // used by the async methods (Task 2)
     pub(crate) inner: chatjimmy::Client,
 }
 
@@ -44,5 +46,33 @@ impl Client {
             b = b.timeout(seconds("timeout", t)?);
         }
         Ok(Self { inner: b.build().map_err(to_py_err)? })
+    }
+
+    fn ask<'py>(&self, py: Python<'py>, prompt: String) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        future_into_py(py, async move { client.ask(&prompt).await.map_err(to_py_err) })
+    }
+
+    fn chat<'py>(&self, py: Python<'py>, request: ChatRequest) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let req = request.to_core();
+        future_into_py(py, async move {
+            client.chat(req).await.map(ChatResponse::from).map_err(to_py_err)
+        })
+    }
+
+    fn health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        future_into_py(py, async move {
+            client.health().await.map(HealthStatus::from).map_err(to_py_err)
+        })
+    }
+
+    fn models<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        future_into_py(py, async move {
+            let models = client.models().await.map_err(to_py_err)?;
+            Ok(models.into_iter().map(Model::from).collect::<Vec<_>>())
+        })
     }
 }

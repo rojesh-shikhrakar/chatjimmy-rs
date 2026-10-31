@@ -48,7 +48,7 @@ impl Attachment {
     }
 }
 
-#[pyclass(frozen, module = "chatjimmy")]
+#[pyclass(frozen, from_py_object, module = "chatjimmy")]
 #[derive(Clone)]
 pub struct ChatRequest {
     #[pyo3(get)]
