@@ -1,0 +1,25 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "chatjimmy"
+version = "0.1.0"
+description = "Async Python client for the chatjimmy.ai API (Rust core)"
+requires-python = ">=3.10"
+license = "MIT"
+classifiers = ["Programming Language :: Rust", "Typing :: Typed"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "chatjimmy._chatjimmy"
+features = ["pyo3/extension-module"]
+
+[dependency-groups]
+dev = ["maturin>=1.5,<2", "pytest", "pytest-asyncio", "mypy"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["live: hits the real chatjimmy.ai (run with -m live)"]
+addopts = "-m 'not live'"
