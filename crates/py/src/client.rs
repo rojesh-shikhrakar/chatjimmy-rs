@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::future_into_py;
 
 use crate::errors::to_py_err;
+use crate::stream::ChatStream;
 use crate::types::{ChatRequest, ChatResponse, HealthStatus, Model};
 
 /// Seconds as a float, validated so `Duration::from_secs_f64` can never panic.
@@ -59,6 +60,11 @@ impl Client {
         future_into_py(py, async move {
             client.chat(req).await.map(ChatResponse::from).map_err(to_py_err)
         })
+    }
+
+    /// Plain method returning an async iterator; connects on the first `__anext__`.
+    fn chat_stream(&self, request: ChatRequest) -> ChatStream {
+        ChatStream::new(self.inner.clone(), request.to_core())
     }
 
     fn health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
