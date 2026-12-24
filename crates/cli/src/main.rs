@@ -1,18 +1,25 @@
 mod ask;
 mod batch;
 mod chat;
+mod context;
+mod shell;
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "chatjimmy", about = "Command-line client for chatjimmy.ai")]
+// Bare `chatjimmy` shows help in a terminal, but reads the prompt when piped to.
+#[command(arg_required_else_help = std::io::stdin().is_terminal())]
 struct Cli {
     #[command(subcommand)]
-    cmd: Command,
+    cmd: Option<Command>,
+    // Used when no subcommand is given: `chatjimmy "hi"` is `chatjimmy ask "hi"`.
+    #[command(flatten)]
+    ask: AskArgs,
     #[arg(long, global = true, default_value = chatjimmy::DEFAULT_MODEL)]
     model: String,
     /// System prompt
@@ -24,18 +31,23 @@ struct Cli {
     base_url: String,
 }
 
+#[derive(Args)]
+struct AskArgs {
+    /// Prompt to send; `-` or omitted reads it from stdin. Start it with '$ ' to get a shell
+    /// command you can edit, then run with Enter; name files with @, as in '$ sort @sales.csv'
+    prompt: Option<String>,
+    /// Print text as it arrives
+    #[arg(long)]
+    stream: bool,
+    /// Print stats as JSON to stderr
+    #[arg(long)]
+    stats: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
-    /// Ask one question. Reads the prompt from stdin if PROMPT is `-` or omitted.
-    Ask {
-        prompt: Option<String>,
-        /// Print text as it arrives
-        #[arg(long)]
-        stream: bool,
-        /// Print stats as JSON to stderr
-        #[arg(long)]
-        stats: bool,
-    },
+    /// Ask one question (the default; `ask` may be omitted)
+    Ask(AskArgs),
     /// Interactive multi-turn chat; reads one message per line from stdin and remembers the
     /// conversation. Set --system/--model/--top-k up front. `/reset` clears history, `/exit` quits.
     Chat,
@@ -72,8 +84,12 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         .base_url(&cli.base_url)
         .build()
         .map_err(|e| e.to_string())?;
-    match cli.cmd {
-        Command::Ask { prompt, stream, stats } => {
+    // Don't silently drop ask arguments placed before a subcommand (`chatjimmy hi chat`).
+    if cli.cmd.is_some() && (cli.ask.prompt.is_some() || cli.ask.stream || cli.ask.stats) {
+        return Err("PROMPT, --stream and --stats can't come before a subcommand".into());
+    }
+    match cli.cmd.unwrap_or(Command::Ask(cli.ask)) {
+        Command::Ask(AskArgs { prompt, stream, stats }) => {
             let prompt = match prompt.as_deref() {
                 Some(p) if p != "-" => p.to_string(),
                 _ => strip_bom(&read_stdin()?).trim_end().to_string(),
@@ -82,7 +98,10 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 return Err("empty prompt".into());
             }
             let opts = ask::Opts { model: &cli.model, system: &cli.system, top_k: cli.top_k, stream, stats };
-            ask::run(&client, &prompt, &opts).await?;
+            match prompt.strip_prefix("$ ") {
+                Some(question) => shell::run(&client, question, &opts).await?,
+                None => ask::run(&client, &prompt, &opts).await?,
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Chat => {

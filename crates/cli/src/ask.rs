@@ -58,6 +58,6 @@ pub fn emit(text: &str) -> Result<bool, String> {
     }
 }
 
-fn print_stats(s: &Stats) {
+pub fn print_stats(s: &Stats) {
     eprintln!("{}", serde_json::to_string(s).expect("Stats serializes"));
 }

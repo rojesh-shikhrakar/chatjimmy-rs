@@ -96,6 +96,66 @@ async fn ask_stats_goes_to_stderr_as_json() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ask_keyword_is_optional() {
+    let s = server().await;
+    let cases: [(&[&str], &str); 5] = [
+        (&["hello"], ""),
+        (&["hello", "--stream"], ""),
+        (&["--model", "m", "hello"], ""),
+        (&["--model", "m", "ask", "hello"], ""),
+        (&[], "hello\n"),
+    ];
+    for (args, stdin) in cases {
+        let o = cli(&s, args, stdin);
+        assert_eq!((out(&o).as_str(), o.status.code()), ("hi there\n", Some(0)), "{args:?}: {}", err(&o));
+    }
+    for r in s.received_requests().await.unwrap() {
+        let body: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(body["messages"][0]["content"], "hello");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_args_before_subcommand_are_an_error() {
+    let s = server().await;
+    for args in [["hello", "chat"], ["--stream", "ask"]] {
+        let o = cli(&s, &args, "");
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(err(&o).contains("before a subcommand"), "{}", err(&o));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dollar_prompt_prints_command_when_not_a_terminal() {
+    let s = MockServer::start().await;
+    let body = "```bash\necho hi\n```<|stats|>{}<|/stats|>";
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&s)
+        .await;
+    let o = cli(&s, &["$ say hi"], "");
+    assert_eq!((out(&o).as_str(), o.status.code()), ("echo hi\n", Some(0)), "{}", err(&o));
+    let reqs = s.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["messages"][0]["content"], "say hi");
+    // Tests run in the package folder; its file names are sent as context.
+    assert!(body.to_string().contains("Cargo.toml"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dollar_prompt_attaches_at_files_but_plain_prompt_does_not() {
+    let s = server().await;
+    let o = cli(&s, &["$ show @Cargo.toml"], "");
+    assert_eq!(out(&o), "hi there\n", "{}", err(&o));
+    assert_eq!(err(&o), "context: Cargo.toml\n");
+    assert_eq!(err(&cli(&s, &["show @Cargo.toml"], "")), "");
+    let reqs = s.received_requests().await.unwrap();
+    let sent = |i: usize| String::from_utf8(reqs[i].body.clone()).unwrap();
+    assert!(sent(0).contains("chatjimmy-cli"), "{}", sent(0));
+    assert!(!sent(1).contains("chatjimmy-cli"), "{}", sent(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn batch_mixed_records_and_exit_2() {
     let s = server().await;
     let input = "ok one\n{\"prompt\":\"two\",\"id\":\"B\"}\n{\"prompt\":5}\n";
@@ -190,7 +250,7 @@ async fn closed_stdout_exits_quietly() {
 #[tokio::test(flavor = "multi_thread")]
 async fn usage_error_exits_1_and_help_exits_0() {
     let s = server().await;
-    assert_eq!(cli(&s, &["bogus"], "").status.code(), Some(1));
+    assert_eq!(cli(&s, &["--bogus"], "").status.code(), Some(1));
     assert_eq!(cli(&s, &["batch", "-c", "-1"], "").status.code(), Some(1));
     assert_eq!(cli(&s, &["--help"], "").status.code(), Some(0));
 }

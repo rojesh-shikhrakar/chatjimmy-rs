@@ -73,15 +73,36 @@ Numbers are from one machine and one run; rerun both for your own.
 ```
 cargo install --path crates/cli     # installs `chatjimmy`
 
-chatjimmy ask "Explain recursion"          # whole reply at once
-chatjimmy ask "Write a haiku" --stream     # print as it arrives
-echo "hi" | chatjimmy ask -                # prompt from stdin
-chatjimmy ask "hi" --stats                 # stats JSON on stderr
+chatjimmy "Explain recursion"              # whole reply at once
+chatjimmy "Write a haiku" --stream         # print as it arrives
+echo "hi" | chatjimmy                      # prompt from stdin
+chatjimmy "hi" --stats                     # stats JSON on stderr
+chatjimmy '$ list files by size'           # suggest a shell command; edit it, Enter runs it
+chatjimmy '$ sum column 2 of @sales.csv'   # same, with a file as context
 chatjimmy chat                             # interactive multi-turn chat
 chatjimmy batch prompts.txt -c 16          # many prompts, JSONL out (stdin if no file)
 ```
 
+`chatjimmy ask "..."` is the explicit form; use it when the prompt is itself a command name (`chatjimmy ask chat`).
+
 Shared options: `--model`, `--system`, `--top-k`, `--base-url`.
+
+### Shell commands
+
+A prompt starting with `$ ` (dollar, space) asks for one bash command and puts it on an editable line. Enter runs
+it, Ctrl-C cancels. It runs in a child bash, so `cd`, `export` and your aliases don't carry over, and it isn't
+added to your shell history. If stdin or stdout isn't a terminal, the command is printed, not run. `--stream` is
+ignored. Needs bash 4+.
+
+The model also gets context, which is **sent to chatjimmy.ai**:
+
+- By default, the current path and the names in that folder (not contents, not subfolders, at most 200).
+- With `@name`, those files instead: `chatjimmy '$ sum the price column in @sales.csv'`. `@` takes a path, a glob
+  (`@src/*.rs`, `@*.csv`) or part of a file name, searched in subfolders too. Up to 20 files are sent, with the
+  start of each text file (about 8 KB in total); a folder sends its names. What is attached is printed to stderr.
+
+Hidden files, and gitignored ones inside a git repo, are skipped unless you give their exact path (`@.env`).
+An `@name` that matches nothing is left as is, with a warning. For names with spaces use a glob: `@my*file.csv`.
 
 ### Chat
 
