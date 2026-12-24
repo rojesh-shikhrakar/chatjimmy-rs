@@ -70,3 +70,30 @@ async fn no_retry_on_empty_response() {
     assert!(matches!(e, Error::EmptyResponse), "{e:?}");
     assert_eq!(calls(&server).await, 1);
 }
+
+#[tokio::test]
+async fn honors_retry_after_on_429_and_503_only() {
+    async fn elapsed(code: u16) -> Duration {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(code).insert_header("Retry-After", "1"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(OK_BODY))
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let start = std::time::Instant::now();
+        assert_eq!(client.ask("x").await.unwrap(), "hi");
+        assert_eq!(calls(&server).await, 2);
+        start.elapsed()
+    }
+    let (t429, t503, t500) = tokio::join!(elapsed(429), elapsed(503), elapsed(500));
+    let asked = Duration::from_secs(1);
+    assert!(t429 >= asked, "{t429:?}");
+    assert!(t503 >= asked, "{t503:?}");
+    assert!(t500 < asked, "{t500:?}");
+}
