@@ -1,16 +1,16 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
-use chatjimmy::{ChatRequest, Chunk, Client, Message};
+use chatjimmy::{Chunk, Client, Message};
 use futures::StreamExt;
 
-use crate::ask::{emit, Opts};
-use crate::context;
+use crate::ask::{emit, Abort};
+use crate::{context, Defaults};
 
 /// Interactive multi-turn chat: every request carries the full history.
 /// Files named with `@` are sent until others replace them; keeping all would exceed the input limit.
 /// `/reset` clears both, `/exit` (or EOF) quits. The prompt goes to stderr and only on a terminal.
-pub async fn run(client: &Client, o: &Opts<'_>, input: impl BufRead) -> Result<(), String> {
+pub async fn run(client: &Client, d: &Defaults, input: impl BufRead) -> Result<(), String> {
     let tty = std::io::stdin().is_terminal();
     let mut history: Vec<Message> = Vec::new();
     let mut files = String::new();
@@ -36,15 +36,15 @@ pub async fn run(client: &Client, o: &Opts<'_>, input: impl BufRead) -> Result<(
             text => {
                 let (text, new) = context::attach(Path::new("."), text);
                 let attached = if new.is_empty() { files.clone() } else { new };
-                let system = context::with_files(o.system, &attached);
+                let system = context::with_files(&d.system_prompt, &attached);
                 history.push(Message::user(text));
-                match turn(client, &history, &Opts { system: &system, ..*o }).await {
-                    Ok(Some(reply)) => {
+                match turn(client, &history, &system, d).await {
+                    Ok(reply) => {
                         history.push(Message::assistant(reply));
                         files = attached;
                     }
-                    Ok(None) => return Ok(()), // reader gone
-                    Err(e) => {
+                    Err(Abort::PipeClosed) => return Ok(()), // reader gone
+                    Err(Abort::Failed(e)) => {
                         history.pop(); // failed turn must not poison the context
                         eprintln!("chatjimmy: error: {e}");
                     }
@@ -56,21 +56,18 @@ pub async fn run(client: &Client, o: &Opts<'_>, input: impl BufRead) -> Result<(
     Ok(())
 }
 
-/// Streams the reply to stdout and returns it. `None` = stdout closed.
-async fn turn(client: &Client, history: &[Message], o: &Opts<'_>) -> Result<Option<String>, String> {
-    let req = ChatRequest::new(history.iter().cloned())
-        .model(o.model)
-        .system_prompt(o.system)
-        .top_k(o.top_k);
-    let mut stream = client.chat_stream(req).await.map_err(|e| e.to_string())?;
+/// Streams the reply to stdout and returns it.
+async fn turn(client: &Client, history: &[Message], system: &str, d: &Defaults) -> Result<String, Abort> {
+    let mut req = d.request("").system_prompt(system);
+    req.messages = history.to_vec();
+    let mut stream = client.chat_stream(req).await?;
     let mut reply = String::new();
     while let Some(chunk) = stream.next().await {
-        if let Chunk::Text(t) = chunk.map_err(|e| e.to_string())? {
-            if !emit(&t)? {
-                return Ok(None);
-            }
+        if let Chunk::Text(t) = chunk? {
+            emit(&t)?;
             reply += &t;
         }
     }
-    Ok(emit("\n")?.then_some(reply))
+    emit("\n")?;
+    Ok(reply)
 }

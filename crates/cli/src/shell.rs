@@ -2,30 +2,28 @@
 
 use std::io::IsTerminal;
 
-use chatjimmy::{ChatRequest, Client, Message};
+use chatjimmy::Client;
 
-use crate::ask::{emit, print_stats, Opts};
+use crate::ask::{emit, print_stats, quiet};
+use crate::Defaults;
 
 /// Bash supplies the line editor (`read -e -i`), so no line-editing dependency is needed.
 const EDIT_AND_RUN: &str = r#"IFS= read -rep '$ ' -i "$1" cmd || exit 130; eval "$cmd""#;
 
 /// On a terminal, never returns on success: the process becomes the command and exits with its
 /// status. Otherwise prints the command without running it.
-pub async fn run(client: &Client, question: &str, o: &Opts<'_>) -> Result<(), String> {
+pub async fn run(client: &Client, question: &str, d: &Defaults, stats: bool) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
     let (question, context) = crate::context::gather(&cwd, question);
     let system = format!(
         "You translate requests into one bash command for {}. Reply with only the command, on a \
          single line. No explanation, no markdown, no comments.\n{}\n\n{context}",
         std::env::consts::OS,
-        o.system
+        d.system_prompt
     );
-    let req = ChatRequest::new([Message::user(question)])
-        .model(o.model)
-        .system_prompt(system.trim_end())
-        .top_k(o.top_k);
+    let req = d.request(&question).system_prompt(system.trim_end());
     let r = client.chat(req).await.map_err(|e| e.to_string())?;
-    if let (true, Some(s)) = (o.stats, &r.stats) {
+    if let (true, Some(s)) = (stats, &r.stats) {
         print_stats(s);
     }
     let cmd = extract(&r.text).ok_or_else(|| format!("no single command in reply: {:?}", r.text))?;
@@ -37,7 +35,7 @@ pub async fn run(client: &Client, question: &str, o: &Opts<'_>) -> Result<(), St
         let e = std::process::Command::new("bash").args(["-c", EDIT_AND_RUN, "chatjimmy", cmd]).exec();
         return Err(format!("bash: {e}"));
     }
-    emit(&format!("{cmd}\n")).map(drop)
+    quiet(emit(&format!("{cmd}\n")).map_err(Into::into))
 }
 
 /// The command in a reply, without code fences, backticks or a `$ ` prompt. `None` unless it is

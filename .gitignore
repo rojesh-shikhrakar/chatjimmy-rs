@@ -1,3 +1,9 @@
 target/
 .env
 .superpowers/
+.venv/
+__pycache__/
+*.so
+*.pyc
+.mypy_cache/
+.pytest_cache/

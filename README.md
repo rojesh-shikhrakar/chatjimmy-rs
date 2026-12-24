@@ -140,3 +140,45 @@ One JSON line per request is written to stdout as each finishes (completion orde
 Exit codes: `0` all succeeded, `2` some failed (including unparseable lines), `1` fatal (unreadable file, bad
 arguments). `ask` exits `0` or `1`. Errors go to stderr as `chatjimmy: error: ...`. The whole input is read into
 memory before the run starts.
+
+## Python
+
+Async-first bindings over the Rust core (`crates/py`, import name `chatjimmy`).
+
+```
+cd crates/py
+uv sync --no-install-project --group dev
+uv run --no-sync maturin develop          # or: maturin build --release, then pip install the wheel
+uv run --no-sync pytest                   # mocked tests; `pytest -m live` hits the real service
+```
+
+```python
+import asyncio
+from chatjimmy import ChatRequest, Client, Message
+
+async def main():
+    client = Client()
+    print(await client.ask("hi"))
+
+    req = ChatRequest([Message.user("Write a haiku")], system_prompt="Be brief", top_k=4)
+    print((await client.chat(req)).text)
+
+    stream = client.chat_stream(req)             # opt-in streaming
+    async for chunk in stream:
+        print(chunk, end="", flush=True)
+    print(stream.stats)                          # Stats once the stream has ended
+
+    reqs = [ChatRequest([Message.user(f"{i}+1=")]) for i in range(100)]
+    results = await client.chat_many(reqs, concurrency=16)   # input order; items are ChatResponse or ChatJimmyError
+    async for i, r in client.chat_many_stream(reqs, concurrency=16):  # completion order
+        ...
+
+asyncio.run(main())
+```
+
+Errors derive from `ChatJimmyError`: `HttpError`, `StatusError` (`.code`, `.body`), `EmptyResponseError`,
+`BadStatsError`, `DecodeError`. Batch failures are returned as values, like
+`asyncio.gather(..., return_exceptions=True)`. Cancelling a task (or `asyncio.wait_for` timing out) aborts the
+request. `Message` has only `user`/`assistant`/`system` constructors.
+
+Before publishing: check that the `chatjimmy` name is free on PyPI.

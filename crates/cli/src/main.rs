@@ -62,6 +62,22 @@ enum Command {
     },
 }
 
+/// Request options shared by `ask` and `batch` (batch lines may override them).
+pub struct Defaults {
+    pub model: String,
+    pub system_prompt: String,
+    pub top_k: u32,
+}
+
+impl Defaults {
+    pub fn request(&self, prompt: &str) -> chatjimmy::ChatRequest {
+        chatjimmy::ChatRequest::new([chatjimmy::Message::user(prompt)])
+            .model(&self.model)
+            .system_prompt(&self.system_prompt)
+            .top_k(self.top_k)
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // clap exits 2 on usage errors, which would collide with batch's "some requests failed".
@@ -82,6 +98,9 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, String> {
+    if !(cli.base_url.starts_with("http://") || cli.base_url.starts_with("https://")) {
+        return Err(format!("--base-url must start with http:// or https://: {}", cli.base_url));
+    }
     let client = chatjimmy::Client::builder()
         .base_url(&cli.base_url)
         .build()
@@ -90,31 +109,32 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
     if cli.cmd.is_some() && (cli.ask.prompt.is_some() || cli.ask.stream || cli.ask.stats) {
         return Err("PROMPT, --stream and --stats can't come before a subcommand".into());
     }
+    let mut defaults = Defaults { model: cli.model, system_prompt: cli.system, top_k: cli.top_k };
     match cli.cmd.unwrap_or(Command::Ask(cli.ask)) {
         Command::Ask(AskArgs { prompt, stream, stats }) => {
             let (prompt, piped) = match prompt {
                 Some(p) if p != "-" => (p, false),
-                _ => (strip_bom(&read_stdin()?).trim_end().to_string(), true),
+                _ => (read_stdin()?, true),
             };
+            let prompt = strip_bom(&prompt).trim_end();
             if prompt.is_empty() {
                 return Err("empty prompt".into());
             }
-            let opts = ask::Opts { model: &cli.model, system: &cli.system, top_k: cli.top_k, stream, stats };
+            let opts = ask::Opts { stream, stats };
             if let Some(question) = prompt.strip_prefix("$ ") {
-                shell::run(&client, question, &opts).await?;
+                shell::run(&client, question, &defaults, stats).await?;
             } else if piped {
                 // Often code or a diff, where `@Override` must not attach a file.
-                ask::run(&client, &prompt, &opts).await?;
+                ask::run(&client, prompt, &defaults, &opts).await?;
             } else {
-                let (prompt, files) = context::attach(Path::new("."), &prompt);
-                let system = context::with_files(&cli.system, &files);
-                ask::run(&client, &prompt, &ask::Opts { system: &system, ..opts }).await?;
+                let (prompt, files) = context::attach(Path::new("."), prompt);
+                defaults.system_prompt = context::with_files(&defaults.system_prompt, &files);
+                ask::run(&client, &prompt, &defaults, &opts).await?;
             }
             Ok(ExitCode::SUCCESS)
         }
         Command::Chat => {
-            let opts = ask::Opts { model: &cli.model, system: &cli.system, top_k: cli.top_k, stream: true, stats: false };
-            chat::run(&client, &opts, std::io::stdin().lock()).await?;
+            chat::run(&client, &defaults, std::io::stdin().lock()).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Batch { file, concurrency } => {
@@ -122,7 +142,6 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 Some(path) => std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?,
                 None => read_stdin()?,
             };
-            let defaults = batch::Defaults { model: cli.model, system_prompt: cli.system, top_k: cli.top_k };
             let mut out = std::io::stdout().lock();
             let lines = strip_bom(&input).lines().map(String::from);
             match batch::run_batch(&client, lines, &defaults, concurrency, &mut out).await {
