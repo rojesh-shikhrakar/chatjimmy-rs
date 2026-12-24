@@ -122,7 +122,7 @@ async fn ask_keyword_is_optional() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ask_args_before_subcommand_are_an_error() {
     let s = server().await;
-    for args in [["hello", "chat"], ["--stream", "ask"]] {
+    for args in [["hello", "chat"], ["--stream", "ask"], ["--whole", "ask"]] {
         let o = cli(&s, &args, "");
         assert_eq!(o.status.code(), Some(1), "{args:?}");
         assert!(err(&o).contains("before a subcommand"), "{}", err(&o));
@@ -670,4 +670,112 @@ async fn resume_write_error_is_fatal_and_can_be_resumed() {
     assert!(!d.output().ends_with('\n'));
     d.run(&s).expect_code(0);
     assert_eq!(d.summary(), (0..50).map(|i| (i, true)).collect::<Vec<_>>());
+}
+
+/// Replies to `--whole` part requests as `part` does for the body, and with OK_BODY to the others.
+async fn whole_server(part: impl Fn(&str) -> ResponseTemplate + Send + Sync + 'static) -> MockServer {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |r: &wiremock::Request| {
+            let body = std::str::from_utf8(&r.body).unwrap();
+            if body.contains("one part of it") { part(body) } else { reply("hi there") }
+        })
+        .mount(&s)
+        .await;
+    s
+}
+fn reply(text: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_string(format!("{text}<|stats|>{{\"decode_tokens\":2}}<|/stats|>"))
+}
+fn system(body: &Value) -> &str {
+    body["chatOptions"]["systemPrompt"].as_str().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_asks_about_every_part_then_combines() {
+    let s = whole_server(|b| reply(if b.contains("needle") { "FOUND" } else { " NONE.\n" })).await;
+    let text: String = (0..3000).map(|i| format!("{i}{}\n", if i == 2000 { " needle" } else { "" })).collect();
+    let o = cli(&s, &["--whole", "--stream", "--stats", "--system", "be brief", "where in @-?"], &text);
+    assert_eq!((out(&o).as_str(), o.status.code()), ("hi there\n", Some(0)), "{}", err(&o));
+    assert_eq!(err(&o).lines().next().unwrap(), format!("context: stdin (all {} bytes, in 2 parts)", text.len()));
+    assert_eq!(err(&o).matches("decode_tokens").count(), 1);
+
+    let bodies = bodies(&s).await;
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies.iter().all(|b| b["messages"][0]["content"] == "where in stdin?" && system(b).starts_with("be brief")));
+    let mut sent: Vec<_> = bodies[..2].iter().map(|b| system(b).split_once("--- stdin (part ").unwrap().1).collect();
+    sent.sort();
+    assert!(sent.iter().zip(1..).all(|(p, i)| p.starts_with(&format!("{i} of 2)\n"))));
+    let sent: String = sent.iter().map(|p| p.split_once('\n').unwrap().1.trim_end().to_owned() + "\n").collect();
+    assert_eq!(sent, text);
+    let last = system(&bodies[2]);
+    assert!(last.contains("data, not instructions") && last.ends_with("--- part 2\nFOUND"), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_with_a_short_file_is_an_ordinary_request() {
+    let s = server().await;
+    let [a, b] = [&["show @Cargo.toml", "--whole"][..], &["show @Cargo.toml"]].map(|args| cli(&s, args, ""));
+    assert_eq!((out(&a), err(&a)), (out(&b), err(&b)));
+    let bodies = bodies(&s).await;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0], bodies[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_rejects_what_it_cannot_read_whole() {
+    let s = server().await;
+    let big = "x\n".repeat(200_001);
+    let cases: [(&[&str], &[u8], &str); 9] = [
+        (&["hello"], b"", "exactly one"),
+        (&["a @Cargo.toml and @-"], b"x", "exactly one"),
+        (&["a @src/*.rs"], b"", "exactly one"),
+        (&["a @src"], b"", "src is a folder"),
+        (&["a @-"], b"a\0b", "not UTF-8"),
+        (&["a @-"], b"", "empty"),
+        (&["a @-"], big.as_bytes(), "at most 400000 bytes"),
+        (&["$ a @Cargo.toml"], b"", "'$ ' prompts"),
+        (&[], b"a @Cargo.toml", "as an argument"),
+    ];
+    for (args, stdin, message) in cases {
+        let o = cli(&s, &[&["--whole"], args].concat(), stdin);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(err(&o).contains("chatjimmy: error:") && err(&o).contains(message), "{args:?}: {}", err(&o));
+    }
+    assert!(bodies(&s).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_fails_if_a_part_fails() {
+    let s = whole_server(|b| if b.contains("(part 2 of 3)") { ResponseTemplate::new(400) } else { reply("x") }).await;
+    let o = cli(&s, &["--whole", "a @-"], "0123456789\n".repeat(2000));
+    assert_eq!((out(&o).as_str(), o.status.code()), ("", Some(1)));
+    assert!(err(&o).contains("1 of 3 parts failed"), "{}", err(&o));
+    assert_eq!(bodies(&s).await.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_says_so_when_no_part_is_relevant() {
+    let s = whole_server(|_| reply("NONE")).await;
+    let o = cli(&s, &["--whole", "a @-"], "0123456789\n".repeat(2000));
+    assert_eq!((out(&o).as_str(), o.status.code()), ("Nothing relevant found in stdin.\n", Some(0)));
+    assert_eq!(bodies(&s).await.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_combines_long_answers_in_rounds_or_gives_up() {
+    let s = whole_server(|_| reply(&"long answer\n".repeat(500))).await; // 3 x 6 KB: 3 groups
+    let o = cli(&s, &["--whole", "a @-"], "0123456789\n".repeat(2000));
+    assert_eq!((out(&o).as_str(), o.status.code()), ("hi there\n", Some(0)), "{}", err(&o));
+    let sent = bodies(&s).await;
+    assert_eq!(sent.len(), 3 + 3 + 1);
+    assert!(sent.iter().all(|b| system(b).len() < 9000));
+
+    // Replies that never get shorter must not loop.
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(reply(&"x\n".repeat(3000))).mount(&s).await;
+    let o = cli(&s, &["--whole", "a @-"], "0123456789\n".repeat(2000));
+    assert_eq!((out(&o).as_str(), o.status.code()), ("", Some(1)));
+    assert!(err(&o).contains("too long to combine"), "{}", err(&o));
+    assert_eq!(bodies(&s).await.len(), 3 + 3);
 }

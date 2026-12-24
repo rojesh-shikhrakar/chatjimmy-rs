@@ -77,6 +77,7 @@ cargo install --path crates/cli     # installs `chatjimmy`
 chatjimmy "Explain recursion"              # whole reply at once
 chatjimmy "Explain @src/main.rs"           # attach files with @
 git diff | chatjimmy "Review this: @-"     # attach piped input with @-
+chatjimmy --whole "Any errors in @big.log?" # read all of a long file, not just its start
 chatjimmy "Write a haiku" --stream         # print as it arrives
 echo "hi" | chatjimmy                      # prompt from stdin
 chatjimmy "hi" --stats                     # stats JSON on stderr
@@ -107,6 +108,21 @@ An `@name` that matches nothing is left as is, with a warning. For names with sp
 `@-` attaches what is piped to stdin, within the same 8 KB: `git diff | chatjimmy "write a commit message for @-"`.
 It is an error if stdin is a terminal, empty, binary or not UTF-8. Without `@-`, stdin is not read when the prompt is an
 argument. `@-` doesn't work in `chat` or in a prompt read from stdin. For a file named `-`, use `@./-`.
+
+#### Long files: `--whole`
+
+`chatjimmy --whole "what errors occur in @big.log?"` reads all of one text file, or of `@-`, up to 400 KB. It splits
+the text into parts of up to 8 KB at line ends, asks the question about each (4 requests at a time), then combines
+the answers, in several rounds if they are long. The **whole text is sent to chatjimmy.ai**; its size and the number
+of parts are printed to stderr first. A file that fits in one request is sent as usual.
+
+If any part fails, there is no answer, only an error. `--stream` and `--stats` apply to the final request. It doesn't
+work with `$ ` prompts, folders, or more than one file. Expect seconds to a few minutes: the service sometimes stalls.
+
+The model is small, so check what matters. In tests on one synthetic 90 KB log it named every kind of error and found
+a fact stated on a single line, but it can also mix in something unrelated, or miss lines. Summaries were generic and
+had wrong numbers. **Don't use it to count or add up**: asked for the number of error lines (30), it gave anything
+from 17 to 39. Use `grep -c` for that.
 
 ### Shell commands
 
