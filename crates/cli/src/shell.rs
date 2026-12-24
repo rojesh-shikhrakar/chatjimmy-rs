@@ -11,10 +11,10 @@ use crate::Defaults;
 const EDIT_AND_RUN: &str = r#"IFS= read -rep '$ ' -i "$1" cmd || exit 130; eval "$cmd""#;
 
 /// On a terminal, never returns on success: the process becomes the command and exits with its
-/// status. Otherwise prints the command without running it.
-pub async fn run(client: &Client, question: &str, d: &Defaults, stats: bool) -> Result<(), String> {
+/// status. Otherwise prints the command without running it. `stdin_free`: see `context::attach`.
+pub async fn run(client: &Client, question: &str, d: &Defaults, stats: bool, stdin_free: bool) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
-    let (question, context) = crate::context::gather(&cwd, question);
+    let (question, context) = crate::context::gather(&cwd, question, stdin_free)?;
     let system = format!(
         "You translate requests into one bash command for {}. Reply with only the command, on a \
          single line. No explanation, no markdown, no comments.\n{}\n\n{context}",

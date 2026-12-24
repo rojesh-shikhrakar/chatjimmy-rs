@@ -23,7 +23,7 @@ async fn server() -> MockServer {
     s
 }
 
-fn cli(server: &MockServer, args: &[&str], stdin: &str) -> Output {
+fn cli(server: &MockServer, args: &[&str], stdin: impl AsRef<[u8]>) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_chatjimmy"))
         .args(args)
         .args(["--base-url", &server.uri()])
@@ -32,7 +32,8 @@ fn cli(server: &MockServer, args: &[&str], stdin: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    // `@-` stops reading early, so a long write may fail with a broken pipe.
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_ref());
     child.wait_for_output()
 }
 
@@ -165,6 +166,78 @@ async fn argument_prompts_attach_at_files_but_stdin_does_not() {
     for b in &bodies[2..] {
         assert_eq!(b["chatOptions"]["systemPrompt"], "");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_dash_attaches_piped_stdin() {
+    let s = server().await;
+    for prompt in ["explain @-, please @-?", "$ explain @-, please @-?"] {
+        let o = cli(&s, &["--system", "be brief", prompt], "piped text");
+        assert_eq!((out(&o).as_str(), err(&o).as_str()), ("hi there\n", "context: stdin\n"), "{prompt}");
+    }
+    for b in bodies(&s).await {
+        assert_eq!(b["messages"][0]["content"], "explain stdin, please stdin?");
+        let system = b["chatOptions"]["systemPrompt"].as_str().unwrap();
+        assert!(system.contains("be brief") && !system.contains("It contains"), "{system}");
+        assert_eq!(system.matches("--- stdin\npiped text").count(), 1, "{system}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_dash_shares_the_size_limit_with_files() {
+    let s = server().await;
+    // More than a pipe holds, so the writer is cut off.
+    let o = cli(&s, &["compare @- with @Cargo.toml"], "é".repeat(500_000));
+    assert_eq!(err(&o), "context: Cargo.toml\ncontext: stdin (start only)\n");
+    assert_eq!(o.status.code(), Some(0));
+    let body = &bodies(&s).await[0];
+    let system = body["chatOptions"]["systemPrompt"].as_str().unwrap();
+    assert!(system.contains("chatjimmy-cli") && system.contains("ééé"), "{system}");
+    assert!((7900..8200).contains(&system.len()), "{}", system.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_dash_without_usable_stdin_is_an_error() {
+    let s = server().await;
+    let cases: [(&[u8], &str); 4] =
+        [(b"", "empty"), (b"\n", "empty"), (b"a\0b", "not UTF-8"), (b"\xff\xfe", "not UTF-8")];
+    for (stdin, message) in cases {
+        for prompt in ["explain @-", "$ explain @-"] {
+            let o = cli(&s, &[prompt], stdin);
+            assert_eq!(o.status.code(), Some(1), "{stdin:?}");
+            assert!(err(&o).starts_with("chatjimmy: error: @-") && err(&o).contains(message), "{}", err(&o));
+        }
+    }
+    assert!(bodies(&s).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_dash_does_not_take_stdin_from_chat_or_a_piped_prompt() {
+    let s = server().await;
+    let o = cli(&s, &["chat"], "one @-\nlast\n");
+    assert!(err(&o).starts_with("chatjimmy: warning: @-"), "{}", err(&o));
+    let o = cli(&s, &[], "$ one @-");
+    assert!(err(&o).starts_with("chatjimmy: warning: @-"), "{}", err(&o));
+    assert_eq!(err(&cli(&s, &[], "one @-")), "");
+    let bodies = bodies(&s).await;
+    assert_eq!(bodies.len(), 4);
+    assert_eq!(bodies[1]["messages"][2]["content"], "last");
+    for i in [0, 2, 3] {
+        assert_eq!(bodies[i]["messages"][0]["content"], "one @-");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdin_is_not_read_without_at_dash() {
+    let s = server().await;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chatjimmy"))
+        .args(["hello", "--base-url", &s.uri()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _open = child.stdin.take(); // `wait` would close it; reading it would block forever
+    assert!(child.wait().unwrap().success());
 }
 
 #[tokio::test(flavor = "multi_thread")]

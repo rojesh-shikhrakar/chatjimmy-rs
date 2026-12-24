@@ -76,6 +76,7 @@ cargo install --path crates/cli     # installs `chatjimmy`
 
 chatjimmy "Explain recursion"              # whole reply at once
 chatjimmy "Explain @src/main.rs"           # attach files with @
+git diff | chatjimmy "Review this: @-"     # attach piped input with @-
 chatjimmy "Write a haiku" --stream         # print as it arrives
 echo "hi" | chatjimmy                      # prompt from stdin
 chatjimmy "hi" --stats                     # stats JSON on stderr
@@ -101,6 +102,10 @@ printed to stderr.
 
 Hidden files, and gitignored ones inside a git repo, are skipped unless you give their exact path (`@.env`).
 An `@name` that matches nothing is left as is, with a warning. For names with spaces use a glob: `@my*file.csv`.
+
+`@-` attaches what is piped to stdin, within the same 8 KB: `git diff | chatjimmy "write a commit message for @-"`.
+It is an error if stdin is a terminal, empty, binary or not UTF-8. Without `@-`, stdin is not read when the prompt is an
+argument. `@-` doesn't work in `chat` or in a prompt read from stdin. For a file named `-`, use `@./-`.
 
 ### Shell commands
 
