@@ -44,6 +44,7 @@ async fn main() -> chatjimmy::Result<()> {
 `chatjimmy::Error`: `Http` (transport/timeout/JSON), `Status { code, body }`, `EmptyResponse` (HTTP 200 with
 nothing in it; the server does this when input exceeds ~6k tokens), `BadStats`, `Decode`.
 Connect errors, timeouts, 429 and 5xx are retried (3 times, exponential backoff with jitter).
+On 429 and 503 a `Retry-After` in seconds sets the minimum wait, up to 30 s (HTTP dates are ignored).
 Streaming retries only before the first byte; a mid-stream failure arrives as `Err`.
 
 ## Tests
