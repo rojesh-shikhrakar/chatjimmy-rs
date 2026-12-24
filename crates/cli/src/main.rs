@@ -3,6 +3,7 @@ mod batch;
 mod chat;
 mod context;
 mod shell;
+mod whole;
 
 use std::collections::HashSet;
 use std::io::{IsTerminal, Read, Write};
@@ -44,6 +45,11 @@ struct AskArgs {
     /// Print stats as JSON to stderr
     #[arg(long)]
     stats: bool,
+    /// Read all of one long attached file (or @-, up to 400 KB), not just its start: asks about
+    /// each part, then combines the answers. Good for finding things, rough for summaries, bad at
+    /// counting. --stream and --stats apply to the final request
+    #[arg(long)]
+    whole: bool,
 }
 
 #[derive(Subcommand)]
@@ -111,14 +117,15 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         .build()
         .map_err(|e| e.to_string())?;
     // Don't silently drop ask arguments placed before a subcommand (`chatjimmy hi chat`).
-    if cli.cmd.is_some() && (cli.ask.prompt.is_some() || cli.ask.stream || cli.ask.stats) {
-        return Err("PROMPT, --stream and --stats can't come before a subcommand".into());
+    if cli.cmd.is_some() && (cli.ask.prompt.is_some() || cli.ask.stream || cli.ask.stats || cli.ask.whole) {
+        return Err("PROMPT, --stream, --stats and --whole can't come before a subcommand".into());
     }
     let mut defaults = Defaults { model: cli.model, system_prompt: cli.system, top_k: cli.top_k };
     match cli.cmd.unwrap_or(Command::Ask(cli.ask)) {
-        Command::Ask(AskArgs { prompt, stream, stats }) => {
+        Command::Ask(AskArgs { prompt, stream, stats, whole }) => {
             let (prompt, piped) = match prompt {
                 Some(p) if p != "-" => (p, false),
+                _ if whole => return Err("--whole needs the prompt as an argument".into()),
                 _ => (read_stdin()?, true),
             };
             let prompt = strip_bom(&prompt).trim_end();
@@ -127,10 +134,15 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             let opts = ask::Opts { stream, stats };
             if let Some(question) = prompt.strip_prefix("$ ") {
+                if whole {
+                    return Err("--whole doesn't work with '$ ' prompts".into());
+                }
                 shell::run(&client, question, &defaults, stats, !piped).await?;
             } else if piped {
                 // Often code or a diff, where `@Override` must not attach a file.
                 ask::run(&client, prompt, &defaults, &opts).await?;
+            } else if whole {
+                whole::run(&client, prompt, defaults, &opts).await?;
             } else {
                 let (prompt, files) = context::attach(Path::new("."), prompt, true)?;
                 defaults.system_prompt = context::with_files(&defaults.system_prompt, &files);
