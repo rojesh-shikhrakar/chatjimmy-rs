@@ -19,4 +19,4 @@ Minor findings from the whole-branch review, deferred on purpose. Each is small;
 - [ ] A mid-`--stream` failure leaves the error on the same line as partial text; emit a newline first.
 - [ ] Batch exits 0 after a closed pipe even if already-written records had failed (spec says "stop quietly").
 - [x] Warn on unknown JSON keys in batch requests (typo like `sytem_prompt` is silently ignored).
-- [ ] README: mention `-c 0` means 1, and that batch exits 0 when the reader closes the pipe.
+- [x] README: mention `-c 0` means 1, and that batch exits 0 when the reader closes the pipe.

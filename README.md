@@ -1,9 +1,21 @@
 # chatjimmy
 
-Unofficial async Rust client for the [chatjimmy.ai](https://chatjimmy.ai) API (Taalas HC1 inference).
-The API has no authentication and may change or go offline at any time.
+Unofficial client for the [chatjimmy.ai](https://chatjimmy.ai) API (Taalas HC1 inference): fast replies from a small
+model (Llama 3.1 8B). The API has no authentication and may change or go offline at any time.
 
-## Usage
+- **[Command line](#cli)**: ask questions about files or piped input, get shell commands suggested, chat, and run
+  resumable batches.
+- **[Rust library](#rust-library)**: async, with streaming, retries and concurrent batches.
+- **[Python package](#python)**: async bindings over the Rust library.
+
+```
+cargo install --path crates/cli
+git diff | chatjimmy "write a commit message for @-"
+```
+
+Whatever you send, including attached files, goes to a third-party service, and input is limited to about 6k tokens.
+
+## Rust library
 
 ```rust
 use chatjimmy::{ChatRequest, Chunk, Client, Message};
@@ -39,13 +51,17 @@ async fn main() -> chatjimmy::Result<()> {
 
 `Client` is cheap to `clone()`. `concurrency` is always explicit.
 
-## Errors
+### Errors
 
 `chatjimmy::Error`: `Http` (transport/timeout/JSON), `Status { code, body }`, `EmptyResponse` (HTTP 200 with
 nothing in it; the server does this when input exceeds ~6k tokens), `BadStats`, `Decode`.
 Connect errors, timeouts, 429 and 5xx are retried (3 times, exponential backoff with jitter).
 On 429 and 503 a `Retry-After` in seconds sets the minimum wait, up to 30 s (HTTP dates are ignored).
 Streaming retries only before the first byte; a mid-stream failure arrives as `Err`.
+`ClientBuilder::timeout` applies to each attempt, not to the waits between them.
+
+Not every overflow is an error: when a request has several messages, the server may silently drop some from the middle
+instead of replying with nothing. Keep long conversations under the limit yourself (`chatjimmy chat` does).
 
 ## Tests
 
@@ -77,7 +93,7 @@ cargo install --path crates/cli     # installs `chatjimmy`
 chatjimmy "Explain recursion"              # whole reply at once
 chatjimmy "Explain @src/main.rs"           # attach files with @
 git diff | chatjimmy "Review this: @-"     # attach piped input with @-
-chatjimmy --whole "Any errors in @big.log?" # read all of a long file, not just its start
+chatjimmy --whole "Any errors in @big.log?"  # read all of a long file, not just its start
 chatjimmy "Write a haiku" --stream         # print as it arrives
 echo "hi" | chatjimmy                      # prompt from stdin
 chatjimmy "hi" --stats                     # stats JSON on stderr
@@ -148,6 +164,7 @@ Set `--system`, `--model`, `--top-k` up front; history is in memory only.
 To stay under the ~6k-token input limit, long chats forget their oldest messages: beyond about 18 KB (system prompt,
 files and history), or if the server still sends an empty reply, the oldest exchanges are left out, with a warning on
 stderr. The system prompt, files and your newest message are always sent, so those alone can still be too long.
+Dense code uses more tokens per byte, so a chat full of it can lose messages from the middle without a warning.
 
 ### Batch
 
@@ -164,7 +181,8 @@ One JSON line per request is written to stdout as each finishes (completion orde
 
 `index` is the 0-based position among non-blank input lines; `id` (a string or number) is echoed unchanged and appears only if the request had one, including on error records. A leading UTF-8 BOM is ignored.
 Exit codes: `0` all succeeded, `2` some failed (including unparseable lines), `1` fatal (unreadable file, bad
-arguments). `ask` exits `0` or `1`. Errors go to stderr as `chatjimmy: error: ...`. The whole input is read into
+arguments). If the reader closes the pipe (`| head`), the run stops with `0`, even if some requests had failed.
+`-c 0` means `-c 1`. `ask` exits `0` or `1`. Errors go to stderr as `chatjimmy: error: ...`. The whole input is read into
 memory before the run starts.
 
 `--resume FILE` writes the records to `FILE` instead. Run the same command again after an interruption or failures:
