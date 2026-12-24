@@ -422,3 +422,69 @@ async fn chat_sends_history_and_reset_clears_it() {
     assert!(bodies[1].contains(r#""systemPrompt":"be brief""#));
     assert!(!bodies[2].contains(r#""content":"one""#));
 }
+
+/// Replies 400 if the newest message has "fail", nothing if it has "huge" or there are over 5 messages.
+async fn limited_server() -> MockServer {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|r: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let newest = messages.last().unwrap()["content"].as_str().unwrap();
+            if newest.contains("fail") {
+                ResponseTemplate::new(400)
+            } else if newest.contains("huge") || messages.len() > 5 {
+                ResponseTemplate::new(200)
+            } else {
+                ResponseTemplate::new(200).set_body_string(OK_BODY)
+            }
+        })
+        .mount(&s)
+        .await;
+    s
+}
+
+/// Messages per request, checking that each request starts and ends with a user message.
+async fn message_counts(s: &MockServer) -> Vec<usize> {
+    let count = |b: &Value| {
+        let messages = b["messages"].as_array().unwrap();
+        assert_eq!((&messages[0]["role"], &messages[messages.len() - 1]["role"]), (&"user".into(), &"user".into()));
+        messages.len()
+    };
+    bodies(s).await.iter().map(count).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_leaves_out_oldest_pairs_over_budget() {
+    let s = limited_server().await;
+    let pad = "x".repeat(7000);
+    let o = cli(&s, &["--system", "be brief", "chat"], &format!("a @Cargo.toml {pad}\nb {pad}\nc {pad}\n"));
+    assert_eq!(out(&o), "hi there\n".repeat(3), "{}", err(&o));
+    assert_eq!(err(&o).matches("without the oldest 2 messages").count(), 1, "{}", err(&o));
+    assert_eq!(message_counts(&s).await, [1, 3, 3]);
+    let last = &bodies(&s).await[2];
+    assert!(last["messages"][0]["content"].as_str().unwrap().starts_with("b "));
+    let system = last["chatOptions"]["systemPrompt"].as_str().unwrap();
+    assert!(system.starts_with("be brief") && system.contains("--- Cargo.toml"), "{system}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_retries_empty_replies_with_less_history() {
+    let s = limited_server().await;
+    let o = cli(&s, &["chat"], "a\nb\nc\nd\ne\n");
+    assert_eq!(out(&o), "hi there\n".repeat(5), "{}", err(&o));
+    assert_eq!(err(&o), "chatjimmy: warning: chat too long, sending without the oldest 4 messages\n");
+    // The 4th turn is retried; what it left out stays out.
+    assert_eq!(message_counts(&s).await, [1, 3, 5, 7, 3, 5]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_failed_turn_keeps_history() {
+    let s = limited_server().await;
+    let pad = "x".repeat(7000);
+    // "fail" is over budget and gets a 400; "huge" gets empty replies until no older pairs remain.
+    let o = cli(&s, &["chat"], &format!("a {pad}\nb {pad}\nfail {pad}\nhuge\nc\n"));
+    assert_eq!(out(&o), "hi there\n".repeat(3), "{}", err(&o));
+    assert_eq!(err(&o).matches("chatjimmy: error:").count(), 2, "{}", err(&o));
+    assert_eq!(message_counts(&s).await, [1, 3, 3, 5, 3, 1, 5]);
+}

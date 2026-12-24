@@ -122,12 +122,15 @@ The model also gets context, which is **sent to chatjimmy.ai**:
 ### Chat
 
 `chatjimmy chat` reads one message per line from stdin and streams each reply to stdout. Every request carries
-the full conversation history. Files attached with `@` are sent again with every message until you attach others,
+the conversation history. Files attached with `@` are sent again with every message until you attach others,
 which replace them. `/reset` clears history and files, `/exit` (or `/quit`, or EOF) quits. The `> ` prompt goes to
 stderr and only when stdin is a terminal, so piping works (`printf 'hi\nand again?\n' | chatjimmy chat`).
 A failed turn prints `chatjimmy: error: ...` to stderr, is dropped from the history, and the session continues.
-Set `--system`, `--model`, `--top-k` up front; history is in memory only and grows until `/reset`
-(very long chats will hit the ~6k-token input limit).
+Set `--system`, `--model`, `--top-k` up front; history is in memory only.
+
+To stay under the ~6k-token input limit, long chats forget their oldest messages: beyond about 18 KB (system prompt,
+files and history), or if the server still sends an empty reply, the oldest exchanges are left out, with a warning on
+stderr. The system prompt, files and your newest message are always sent, so those alone can still be too long.
 
 ### Batch
 

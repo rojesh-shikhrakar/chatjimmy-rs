@@ -14,6 +14,8 @@ pub struct Opts {
 pub enum Abort {
     /// The reader closed stdout (e.g. `| head`): stop quietly.
     PipeClosed,
+    /// The server sent nothing, so nothing was printed; usually the input was too long.
+    Empty(String),
     Failed(String),
 }
 
@@ -29,7 +31,11 @@ impl From<io::Error> for Abort {
 
 impl From<chatjimmy::Error> for Abort {
     fn from(e: chatjimmy::Error) -> Self {
-        Abort::Failed(e.to_string())
+        let msg = e.to_string();
+        match e {
+            chatjimmy::Error::EmptyResponse => Abort::Empty(msg),
+            _ => Abort::Failed(msg),
+        }
     }
 }
 
@@ -42,7 +48,7 @@ pub async fn run(client: &Client, prompt: &str, d: &Defaults, o: &Opts) -> Resul
 pub fn quiet(r: Result<(), Abort>) -> Result<(), String> {
     match r {
         Ok(()) | Err(Abort::PipeClosed) => Ok(()),
-        Err(Abort::Failed(msg)) => Err(msg),
+        Err(Abort::Empty(msg) | Abort::Failed(msg)) => Err(msg),
     }
 }
 
