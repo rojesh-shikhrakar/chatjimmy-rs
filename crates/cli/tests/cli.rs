@@ -458,7 +458,7 @@ async fn message_counts(s: &MockServer) -> Vec<usize> {
 async fn chat_leaves_out_oldest_pairs_over_budget() {
     let s = limited_server().await;
     let pad = "x".repeat(7000);
-    let o = cli(&s, &["--system", "be brief", "chat"], &format!("a @Cargo.toml {pad}\nb {pad}\nc {pad}\n"));
+    let o = cli(&s, &["--system", "be brief", "chat"], format!("a @Cargo.toml {pad}\nb {pad}\nc {pad}\n"));
     assert_eq!(out(&o), "hi there\n".repeat(3), "{}", err(&o));
     assert_eq!(err(&o).matches("without the oldest 2 messages").count(), 1, "{}", err(&o));
     assert_eq!(message_counts(&s).await, [1, 3, 3]);
@@ -483,8 +483,191 @@ async fn chat_failed_turn_keeps_history() {
     let s = limited_server().await;
     let pad = "x".repeat(7000);
     // "fail" is over budget and gets a 400; "huge" gets empty replies until no older pairs remain.
-    let o = cli(&s, &["chat"], &format!("a {pad}\nb {pad}\nfail {pad}\nhuge\nc\n"));
+    let o = cli(&s, &["chat"], format!("a {pad}\nb {pad}\nfail {pad}\nhuge\nc\n"));
     assert_eq!(out(&o), "hi there\n".repeat(3), "{}", err(&o));
     assert_eq!(err(&o).matches("chatjimmy: error:").count(), 2, "{}", err(&o));
     assert_eq!(message_counts(&s).await, [1, 3, 3, 5, 3, 1, 5]);
+}
+
+/// A fresh directory for one `--resume` test, holding `in.txt` and optionally `out.jsonl`.
+struct ResumeDir(std::path::PathBuf);
+impl ResumeDir {
+    fn new(name: &str, input: &str, output: Option<&str>) -> Self {
+        let dir = std::env::temp_dir().join(format!("chatjimmy-resume-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("in.txt"), input).unwrap();
+        if let Some(o) = output {
+            std::fs::write(dir.join("out.jsonl"), o).unwrap();
+        }
+        Self(dir)
+    }
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().into()
+    }
+    fn run(&self, s: &MockServer) -> Output {
+        cli(s, &["batch", &self.path("in.txt"), "--resume", &self.path("out.jsonl")], "")
+    }
+    fn output(&self) -> String {
+        std::fs::read_to_string(self.path("out.jsonl")).unwrap()
+    }
+    /// (index, ok) of every record, sorted.
+    fn summary(&self) -> Vec<(u64, bool)> {
+        let recs = self.output();
+        let recs = recs.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let mut v: Vec<_> = recs.map(|r| (r["index"].as_u64().unwrap(), r["ok"].as_bool().unwrap())).collect();
+        v.sort();
+        v
+    }
+}
+impl Drop for ResumeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const REC0: &str = "{\"index\":0,\"ok\":true,\"text\":\"kept\",\"stats\":null}\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_reruns_only_what_failed() {
+    let s = server().await;
+    let d = ResumeDir::new("failed", "one\n\n{\"prompt\":\"two\",\"id\":1.5}\nthree\n", None);
+    let o = d.run(&s).expect_code(2);
+    assert_eq!((out(&o).as_str(), err(&o).as_str()), ("", "")); // nothing to resume yet
+    assert_eq!(d.summary(), [(0, true), (1, false), (2, true)]);
+
+    let o = d.run(&s).expect_code(2);
+    assert!(err(&o).contains("2 done, 1 remaining"), "{}", err(&o));
+    assert_eq!(d.summary(), [(0, true), (1, false), (2, true)]);
+    assert_eq!(bodies(&s).await.len(), 4);
+
+    let healthy = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_string(OK_BODY)).mount(&healthy).await;
+    d.run(&healthy).expect_code(0);
+    assert_eq!(d.summary(), [(0, true), (1, true), (2, true)]);
+    let done = d.output();
+    let o = d.run(&healthy).expect_code(0);
+    assert!(err(&o).contains("3 done, 0 remaining"), "{}", err(&o));
+    assert_eq!(d.output(), done);
+    assert_eq!(bodies(&healthy).await.len(), 1);
+}
+
+trait Code {
+    fn expect_code(self, code: i32) -> Output;
+}
+impl Code for Output {
+    fn expect_code(self, code: i32) -> Output {
+        assert_eq!(self.status.code(), Some(code), "{}", err(&self));
+        self
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_handles_an_unfinished_last_line() {
+    let s = server().await;
+    let whole = REC0.trim_end();
+    // (last line, requests it takes to finish): a complete record only lacks its newline.
+    let cut = &whole.replace("kept", "é")[..29];
+    for (i, (tail, requests)) in [(cut, 2), ("{\"in", 2), (whole, 1)].into_iter().enumerate() {
+        let before = bodies(&s).await.len();
+        let d = ResumeDir::new(&format!("tail{i}"), "a\nb\n", Some(tail));
+        d.run(&s).expect_code(0);
+        assert_eq!(d.summary(), [(0, true), (1, true)], "{tail}");
+        assert_eq!(bodies(&s).await.len() - before, requests, "{tail}");
+    }
+    // Cut inside a multi-byte character.
+    let d = ResumeDir::new("tail-utf8", "a\n", None);
+    std::fs::write(d.path("out.jsonl"), b"{\"index\":0,\"ok\":true,\"text\":\"\xC3").unwrap();
+    d.run(&s).expect_code(0);
+    assert_eq!(d.summary(), [(0, true)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_keeps_one_record_per_line() {
+    let s = server().await;
+    let failed = "{\"index\":0,\"ok\":false,\"error\":\"e\"}\n";
+    let d = ResumeDir::new("dup", "a\n", Some(&format!("{REC0}{failed}{REC0}")));
+    d.run(&s).expect_code(0);
+    assert_eq!(d.output(), REC0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_refuses_a_mismatched_file_and_leaves_it_alone() {
+    let s = server().await;
+    let with_id = "{\"index\":0,\"id\":\"x\",\"ok\":true,\"text\":\"t\",\"stats\":null}\n";
+    let failed = "{\"index\":1,\"ok\":false,\"error\":\"e\"}\n";
+    let cases = [
+        ("{\"prompt\":\"a\",\"id\":\"y\"}\nb\n", with_id.to_string()), // different id
+        ("a\nb\n", with_id.into()),                                    // id only in the record
+        ("{\"prompt\":\"a\",\"id\":\"x\"}\nb\n", REC0.into()),         // id only in the input
+        ("", REC0.into()),                                             // index out of range
+        ("a\nb\n", format!("{failed}notes\n{REC0}")),
+        ("a\nb\n", format!("{failed}\n{REC0}")),
+        ("a\nb\n", format!("{failed}{{\"index\":0,\"ok\":true}}\n")),
+        ("a\nb\n", format!("{failed}{{\"index\":0,\"ok\":tr\n")), // unfinished, but not the last line
+        ("a\nb\n", format!("{failed}my notes")),                  // no newline, but not a cut-off record
+        ("a\nb\n", format!("{failed}{{\"index\":7}}")),
+    ];
+    for (i, (input, output)) in cases.iter().enumerate() {
+        let d = ResumeDir::new(&format!("bad{i}"), input, Some(output));
+        let o = d.run(&s).expect_code(1);
+        assert!(err(&o).starts_with("chatjimmy: error:"), "case {i}: {}", err(&o));
+        assert_eq!(&d.output(), output, "case {i}");
+        assert_eq!(std::fs::read_dir(&d.0).unwrap().count(), 2, "case {i}: leftover temp file");
+    }
+    assert!(bodies(&s).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_accepts_any_id_it_wrote() {
+    let s = server().await;
+    // serde_json's float parsing can be off by one bit, so ids like these change when re-read.
+    let ids = (0..200).map(|i| format!("{{\"prompt\":\"a\",\"id\":0.{}}}\n", 12345678901234567u64 * (i + 3)));
+    let input: String = ids.collect();
+    let d = ResumeDir::new("float", &input, None);
+    d.run(&s).expect_code(0);
+    let o = d.run(&s).expect_code(0);
+    assert!(err(&o).contains("200 done, 0 remaining"), "{}", err(&o));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_refuses_the_input_file_as_output() {
+    let s = server().await;
+    let d = ResumeDir::new("same", "", None);
+    let p = d.path("in.txt");
+    let o = cli(&s, &["batch", &p, "--resume", &p], "").expect_code(1);
+    assert!(err(&o).contains("same file"), "{}", err(&o));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_keeps_symlink_and_permissions() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let s = server().await;
+    let d = ResumeDir::new("link", "a\n", None);
+    let real = d.path("real.jsonl");
+    std::fs::write(&real, "{\"index\":0,\"ok\":false,\"error\":\"e\"}\n").unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    symlink("real.jsonl", d.path("out.jsonl")).unwrap();
+    d.run(&s).expect_code(0);
+    assert!(std::fs::symlink_metadata(d.path("out.jsonl")).unwrap().is_symlink());
+    assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(d.summary(), [(0, true)]);
+}
+
+/// A file size limit makes a write fail partway, as a full disk would.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_write_error_is_fatal_and_can_be_resumed() {
+    let s = server().await;
+    let d = ResumeDir::new("full", &"a\n".repeat(50), None);
+    let o = Command::new("bash")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_chatjimmy"), "batch"])
+        .args([&d.path("in.txt"), "--resume", &d.path("out.jsonl"), "--base-url", &s.uri()])
+        .output()
+        .unwrap()
+        .expect_code(1);
+    assert!(err(&o).starts_with("chatjimmy: error:"), "{}", err(&o));
+    assert!(!d.output().ends_with('\n'));
+    d.run(&s).expect_code(0);
+    assert_eq!(d.summary(), (0..50).map(|i| (i, true)).collect::<Vec<_>>());
 }

@@ -4,7 +4,8 @@ mod chat;
 mod context;
 mod shell;
 
-use std::io::{IsTerminal, Read};
+use std::collections::HashSet;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -53,12 +54,16 @@ enum Command {
     /// conversation. Attach files with @. Set --system/--model/--top-k up front. `/reset` clears
     /// history and files, `/exit` quits.
     Chat,
-    /// Run many prompts concurrently; one JSON record per request on stdout.
+    /// Run many prompts concurrently; one JSON record per request on stdout (or --resume FILE).
     Batch {
         /// Input file (default: stdin). One plain prompt or JSON request per line.
         file: Option<PathBuf>,
         #[arg(short, long, default_value_t = 16)]
         concurrency: usize,
+        /// Write records to FILE instead of stdout. If FILE exists, keep its successful records
+        /// and run only the rest, so an interrupted or partly failed batch can simply be rerun
+        #[arg(long, value_name = "FILE")]
+        resume: Option<PathBuf>,
     },
 }
 
@@ -137,19 +142,30 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             chat::run(&client, &defaults, std::io::stdin().lock()).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Batch { file, concurrency } => {
-            let input = match file {
-                Some(path) => std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+        Command::Batch { file, concurrency, resume } => {
+            let input = match &file {
+                Some(path) => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
                 None => read_stdin()?,
             };
-            let mut out = std::io::stdout().lock();
-            let lines = strip_bom(&input).lines().map(String::from);
-            match batch::run_batch(&client, lines, &defaults, concurrency, &mut out).await {
+            let lines: Vec<String> = strip_bom(&input).lines().map(String::from).collect();
+            let (done, mut out): (_, Box<dyn Write>) = match &resume {
+                Some(path) => {
+                    // Where /dev/stdin exists, this also catches `--resume f < f`.
+                    let source = file.as_deref().unwrap_or(Path::new("/dev/stdin")).canonicalize();
+                    if source.is_ok_and(|s| path.canonicalize().is_ok_and(|p| p == s)) {
+                        return Err(format!("{}: input and --resume are the same file", path.display()));
+                    }
+                    let (done, out) = batch::resume(path, &lines)?;
+                    (done, Box::new(out))
+                }
+                None => (HashSet::new(), Box::new(std::io::stdout().lock())),
+            };
+            match batch::run_batch(&client, lines, &defaults, concurrency, &done, &mut out).await {
                 Ok(true) => Ok(ExitCode::SUCCESS),
                 Ok(false) => Ok(ExitCode::from(2)),
                 // The reader closed the pipe (e.g. `| head`): stop quietly.
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
-                Err(e) => Err(e.to_string()),
+                Err(e) if resume.is_none() && e.kind() == std::io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
+                Err(e) => Err(resume.map_or(e.to_string(), |p| format!("{}: {e}", p.display()))),
             }
         }
     }
