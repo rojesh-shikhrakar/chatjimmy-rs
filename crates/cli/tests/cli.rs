@@ -51,6 +51,9 @@ fn out(o: &Output) -> String {
 fn err(o: &Output) -> String {
     String::from_utf8(o.stderr.clone()).unwrap()
 }
+async fn bodies(s: &MockServer) -> Vec<Value> {
+    s.received_requests().await.unwrap().iter().map(|r| serde_json::from_slice(&r.body).unwrap()).collect()
+}
 fn records(o: &Output) -> Vec<Value> {
     out(o).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
@@ -143,16 +146,60 @@ async fn dollar_prompt_prints_command_when_not_a_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn dollar_prompt_attaches_at_files_but_plain_prompt_does_not() {
+async fn argument_prompts_attach_at_files_but_stdin_does_not() {
     let s = server().await;
-    let o = cli(&s, &["$ show @Cargo.toml"], "");
-    assert_eq!(out(&o), "hi there\n", "{}", err(&o));
-    assert_eq!(err(&o), "context: Cargo.toml\n");
-    assert_eq!(err(&cli(&s, &["show @Cargo.toml"], "")), "");
-    let reqs = s.received_requests().await.unwrap();
-    let sent = |i: usize| String::from_utf8(reqs[i].body.clone()).unwrap();
-    assert!(sent(0).contains("chatjimmy-cli"), "{}", sent(0));
-    assert!(!sent(1).contains("chatjimmy-cli"), "{}", sent(1));
+    for prompt in ["$ show @Cargo.toml", "show @Cargo.toml"] {
+        let o = cli(&s, &["--system", "be brief", prompt], "");
+        assert_eq!((out(&o).as_str(), err(&o).as_str()), ("hi there\n", "context: Cargo.toml\n"), "{prompt}");
+    }
+    // Piped text is often code, where `@word` is not a file reference.
+    assert_eq!(err(&cli(&s, &[], "show @Cargo.toml")), "");
+    assert_eq!(err(&cli(&s, &["no files"], "")), "");
+    let bodies = bodies(&s).await;
+    for b in &bodies[..2] {
+        assert_eq!(b["messages"][0]["content"], "show Cargo.toml");
+        let system = b["chatOptions"]["systemPrompt"].as_str().unwrap();
+        assert!(system.contains("be brief") && system.contains("chatjimmy-cli"), "{system}");
+    }
+    assert_eq!(bodies[2]["messages"][0]["content"], "show @Cargo.toml");
+    for b in &bodies[2..] {
+        assert_eq!(b["chatOptions"]["systemPrompt"], "");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_keeps_latest_files_until_replaced_or_reset() {
+    let s = server().await;
+    let input = "a @Cargo.toml\nb\nc @src/ask.rs\ne\n/reset\nd\n";
+    let o = cli(&s, &["--system", "be brief", "chat"], input);
+    assert!(o.status.success(), "{}", err(&o));
+    let bodies = bodies(&s).await;
+    let has = |i: usize| {
+        let system = bodies[i]["chatOptions"]["systemPrompt"].as_str().unwrap();
+        assert!(system.starts_with("be brief"), "{system}");
+        (system.contains("--- Cargo.toml"), system.contains("--- src/ask.rs"))
+    };
+    assert_eq!((0..5).map(has).collect::<Vec<_>>(), [(true, false), (true, false), (false, true), (false, true), (false, false)]);
+    assert_eq!(bodies[0]["messages"][0]["content"], "a Cargo.toml");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_failed_turn_drops_its_files() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("bad Cargo.toml"))
+        .respond_with(ResponseTemplate::new(400))
+        .with_priority(1)
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(OK_BODY))
+        .mount(&s)
+        .await;
+    let o = cli(&s, &["chat"], "bad @Cargo.toml\nnext\n");
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(err(&o).contains("chatjimmy: error:"), "{}", err(&o));
+    assert_eq!(bodies(&s).await[1]["chatOptions"]["systemPrompt"], "");
 }
 
 #[tokio::test(flavor = "multi_thread")]

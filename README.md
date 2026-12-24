@@ -74,6 +74,7 @@ Numbers are from one machine and one run; rerun both for your own.
 cargo install --path crates/cli     # installs `chatjimmy`
 
 chatjimmy "Explain recursion"              # whole reply at once
+chatjimmy "Explain @src/main.rs"           # attach files with @
 chatjimmy "Write a haiku" --stream         # print as it arrives
 echo "hi" | chatjimmy                      # prompt from stdin
 chatjimmy "hi" --stats                     # stats JSON on stderr
@@ -87,6 +88,19 @@ chatjimmy batch prompts.txt -c 16          # many prompts, JSONL out (stdin if n
 
 Shared options: `--model`, `--system`, `--top-k`, `--base-url`.
 
+### Files
+
+`@name` in a prompt attaches that file, and its contents are **sent to chatjimmy.ai**. It works in prompts given
+as an argument, in `chat` and in `$` prompts; not in `batch`, nor in a plain prompt read from stdin, where `@` is
+usually code.
+
+`@` takes a path, a glob (`@src/*.rs`, `@*.csv`) or part of a file name, searched in subfolders too. Up to 20 files
+are sent, with the start of each text file (about 8 KB in total); a folder sends its names. What is attached is
+printed to stderr.
+
+Hidden files, and gitignored ones inside a git repo, are skipped unless you give their exact path (`@.env`).
+An `@name` that matches nothing is left as is, with a warning. For names with spaces use a glob: `@my*file.csv`.
+
 ### Shell commands
 
 A prompt starting with `$ ` (dollar, space) asks for one bash command and puts it on an editable line. Enter runs
@@ -97,17 +111,13 @@ ignored. Needs bash 4+.
 The model also gets context, which is **sent to chatjimmy.ai**:
 
 - By default, the current path and the names in that folder (not contents, not subfolders, at most 200).
-- With `@name`, those files instead: `chatjimmy '$ sum the price column in @sales.csv'`. `@` takes a path, a glob
-  (`@src/*.rs`, `@*.csv`) or part of a file name, searched in subfolders too. Up to 20 files are sent, with the
-  start of each text file (about 8 KB in total); a folder sends its names. What is attached is printed to stderr.
-
-Hidden files, and gitignored ones inside a git repo, are skipped unless you give their exact path (`@.env`).
-An `@name` that matches nothing is left as is, with a warning. For names with spaces use a glob: `@my*file.csv`.
+- With `@name`, those files instead (see [Files](#files)): `chatjimmy '$ sum the price column in @sales.csv'`.
 
 ### Chat
 
 `chatjimmy chat` reads one message per line from stdin and streams each reply to stdout. Every request carries
-the full conversation history. `/reset` clears it, `/exit` (or `/quit`, or EOF) quits. The `> ` prompt goes to
+the full conversation history. Files attached with `@` are sent again with every message until you attach others,
+which replace them. `/reset` clears history and files, `/exit` (or `/quit`, or EOF) quits. The `> ` prompt goes to
 stderr and only when stdin is a terminal, so piping works (`printf 'hi\nand again?\n' | chatjimmy chat`).
 A failed turn prints `chatjimmy: error: ...` to stderr, is dropped from the history, and the session continues.
 Set `--system`, `--model`, `--top-k` up front; history is in memory only and grows until `/reset`

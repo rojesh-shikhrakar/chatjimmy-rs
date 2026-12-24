@@ -1,15 +1,19 @@
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::Path;
 
 use chatjimmy::{ChatRequest, Chunk, Client, Message};
 use futures::StreamExt;
 
 use crate::ask::{emit, Opts};
+use crate::context;
 
 /// Interactive multi-turn chat: every request carries the full history.
-/// `/reset` clears it, `/exit` (or EOF) quits. The prompt goes to stderr and only on a terminal.
+/// Files named with `@` are sent until others replace them; keeping all would exceed the input limit.
+/// `/reset` clears both, `/exit` (or EOF) quits. The prompt goes to stderr and only on a terminal.
 pub async fn run(client: &Client, o: &Opts<'_>, input: impl BufRead) -> Result<(), String> {
     let tty = std::io::stdin().is_terminal();
     let mut history: Vec<Message> = Vec::new();
+    let mut files = String::new();
     let prompt = || {
         if tty {
             eprint!("> ");
@@ -24,14 +28,21 @@ pub async fn run(client: &Client, o: &Opts<'_>, input: impl BufRead) -> Result<(
             "/exit" | "/quit" => break,
             "/reset" => {
                 history.clear();
+                files.clear();
                 if tty {
                     eprintln!("(history cleared)");
                 }
             }
             text => {
+                let (text, new) = context::attach(Path::new("."), text);
+                let attached = if new.is_empty() { files.clone() } else { new };
+                let system = context::with_files(o.system, &attached);
                 history.push(Message::user(text));
-                match turn(client, &history, o).await {
-                    Ok(Some(reply)) => history.push(Message::assistant(reply)),
+                match turn(client, &history, &Opts { system: &system, ..*o }).await {
+                    Ok(Some(reply)) => {
+                        history.push(Message::assistant(reply));
+                        files = attached;
+                    }
                     Ok(None) => return Ok(()), // reader gone
                     Err(e) => {
                         history.pop(); // failed turn must not poison the context

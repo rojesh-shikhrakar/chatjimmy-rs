@@ -5,7 +5,7 @@ mod context;
 mod shell;
 
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -34,7 +34,8 @@ struct Cli {
 #[derive(Args)]
 struct AskArgs {
     /// Prompt to send; `-` or omitted reads it from stdin. Start it with '$ ' to get a shell
-    /// command you can edit, then run with Enter; name files with @, as in '$ sort @sales.csv'
+    /// command you can edit, then run with Enter. Attach files with @, as in 'explain @main.rs'
+    /// (not in prompts read from stdin)
     prompt: Option<String>,
     /// Print text as it arrives
     #[arg(long)]
@@ -49,7 +50,8 @@ enum Command {
     /// Ask one question (the default; `ask` may be omitted)
     Ask(AskArgs),
     /// Interactive multi-turn chat; reads one message per line from stdin and remembers the
-    /// conversation. Set --system/--model/--top-k up front. `/reset` clears history, `/exit` quits.
+    /// conversation. Attach files with @. Set --system/--model/--top-k up front. `/reset` clears
+    /// history and files, `/exit` quits.
     Chat,
     /// Run many prompts concurrently; one JSON record per request on stdout.
     Batch {
@@ -90,17 +92,23 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
     }
     match cli.cmd.unwrap_or(Command::Ask(cli.ask)) {
         Command::Ask(AskArgs { prompt, stream, stats }) => {
-            let prompt = match prompt.as_deref() {
-                Some(p) if p != "-" => p.to_string(),
-                _ => strip_bom(&read_stdin()?).trim_end().to_string(),
+            let (prompt, piped) = match prompt {
+                Some(p) if p != "-" => (p, false),
+                _ => (strip_bom(&read_stdin()?).trim_end().to_string(), true),
             };
             if prompt.is_empty() {
                 return Err("empty prompt".into());
             }
             let opts = ask::Opts { model: &cli.model, system: &cli.system, top_k: cli.top_k, stream, stats };
-            match prompt.strip_prefix("$ ") {
-                Some(question) => shell::run(&client, question, &opts).await?,
-                None => ask::run(&client, &prompt, &opts).await?,
+            if let Some(question) = prompt.strip_prefix("$ ") {
+                shell::run(&client, question, &opts).await?;
+            } else if piped {
+                // Often code or a diff, where `@Override` must not attach a file.
+                ask::run(&client, &prompt, &opts).await?;
+            } else {
+                let (prompt, files) = context::attach(Path::new("."), &prompt);
+                let system = context::with_files(&cli.system, &files);
+                ask::run(&client, &prompt, &ask::Opts { system: &system, ..opts }).await?;
             }
             Ok(ExitCode::SUCCESS)
         }
