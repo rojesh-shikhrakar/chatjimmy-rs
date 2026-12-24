@@ -8,8 +8,9 @@ use crate::ask::{emit, Abort};
 use crate::{context, Defaults};
 
 // ponytail: bytes stand in for tokens, at 3 per token of the ~6k limit. English is ~5, but dense code
-// can be ~2 and still go over: the server then sends nothing (`run` retries) or, as seen with several
-// messages, silently ignores part of the input. Count with the model's tokenizer if that matters.
+// can be ~2 and still go over: the server then sends nothing (`run` retries) or, with several messages,
+// silently drops some from the middle (seen live: the first and newest stay). Count with the model's
+// tokenizer if that matters.
 const MAX_BYTES: usize = 18_000;
 /// Each message also costs ~5 tokens of its own.
 const MESSAGE_BYTES: usize = 15;
