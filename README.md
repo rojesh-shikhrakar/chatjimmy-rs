@@ -82,6 +82,7 @@ chatjimmy '$ list files by size'           # suggest a shell command; edit it, E
 chatjimmy '$ sum column 2 of @sales.csv'   # same, with a file as context
 chatjimmy chat                             # interactive multi-turn chat
 chatjimmy batch prompts.txt -c 16          # many prompts, JSONL out (stdin if no file)
+chatjimmy batch prompts.txt --resume out.jsonl   # to a file; rerun to finish what's missing or failed
 ```
 
 `chatjimmy ask "..."` is the explicit form; use it when the prompt is itself a command name (`chatjimmy ask chat`).
@@ -140,6 +141,12 @@ One JSON line per request is written to stdout as each finishes (completion orde
 Exit codes: `0` all succeeded, `2` some failed (including unparseable lines), `1` fatal (unreadable file, bad
 arguments). `ask` exits `0` or `1`. Errors go to stderr as `chatjimmy: error: ...`. The whole input is read into
 memory before the run starts.
+
+`--resume FILE` writes the records to `FILE` instead. Run the same command again after an interruption or failures:
+successful records are kept, failed ones are dropped, and only those and the missing lines are sent. Exit code `0`
+then means every input line has succeeded. If `FILE` isn't a batch output, or its records don't match the input's
+line count or `id`s, the run stops and `FILE` is left untouched. Changed prompt text without an `id` can't be
+detected. Don't run two batches on the same `FILE` at once.
 
 ## Python
 

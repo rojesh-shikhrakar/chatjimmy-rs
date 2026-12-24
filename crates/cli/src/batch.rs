@@ -1,4 +1,7 @@
-use std::io::Write;
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
 
 use chatjimmy::{ChatRequest, Client, Stats};
 use futures::StreamExt;
@@ -93,19 +96,103 @@ fn write_record(out: &mut impl Write, rec: &Record) -> std::io::Result<()> {
     out.flush()
 }
 
+/// Opens the `--resume` file for appending, first dropping its failed and cut-off records.
+/// Returns it with the indices that already succeeded. On error the file is left as it was.
+pub fn resume(path: &Path, lines: &[String]) -> Result<(HashSet<usize>, File), String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = OpenOptions::new().read(true).append(true).create(true).open(path).map_err(fail)?;
+    if !file.metadata().map_err(fail)?.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    let mut old = Vec::new();
+    file.read_to_end(&mut old).map_err(fail)?;
+    let ids: Vec<_> = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| line_id(l)).collect();
+    let (done, kept) = successes(&old, &ids).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !old.is_empty() {
+        let (n, left) = (done.len(), ids.len() - done.len());
+        eprintln!("chatjimmy: resuming {}: {n} done, {left} remaining", path.display());
+    }
+    if kept != old {
+        file = replace(path, &kept).map_err(fail)?;
+    }
+    Ok((done, file))
+}
+
+/// Picks the successful records out of a results file: their indices, and their lines unchanged.
+/// `ids` holds the `id` of each input line.
+fn successes(old: &[u8], ids: &[Option<Value>]) -> Result<(HashSet<usize>, Vec<u8>), String> {
+    const START: &[u8] = b"{\"index\":"; // how every record begins
+    let (mut done, mut kept) = (HashSet::new(), Vec::new());
+    for (n, line) in old.split_inclusive(|&b| b == b'\n').enumerate() {
+        let rec: Value = match serde_json::from_slice(line) {
+            Ok(rec) => rec,
+            // Only the last line can lack a newline: a record cut off by an interruption.
+            Err(_) if !line.ends_with(b"\n") && (line.starts_with(START) || START.starts_with(line)) => break,
+            Err(_) => Value::Null,
+        };
+        let (index, ok) = match (rec["index"].as_u64(), &rec["ok"], &rec["text"], &rec["error"]) {
+            (Some(i), Value::Bool(true), Value::String(_), _) => (i as usize, true),
+            (Some(i), Value::Bool(false), _, Value::String(_)) => (i as usize, false),
+            _ => return Err(format!("line {} is not a batch record; is this the right file?", n + 1)),
+        };
+        if !ok {
+            continue;
+        }
+        // Re-read the input's id as the record's was: float parsing can be off by one bit.
+        let id = ids.get(index).map(|id| id.as_ref().and_then(|v| serde_json::from_str(&v.to_string()).ok()));
+        if id != Some(rec.get("id").cloned()) {
+            return Err(format!("line {} (index {index}) doesn't match the input; has the input changed?", n + 1));
+        }
+        if done.insert(index) {
+            kept.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
+            kept.push(b'\n');
+        }
+    }
+    Ok((done, kept))
+}
+
+/// Atomically replaces the contents of `path`, keeping its permissions and any symlink to it.
+/// Returns the new file, open for appending.
+fn replace(path: &Path, data: &[u8]) -> std::io::Result<File> {
+    let path = path.canonicalize()?;
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().append(true).create_new(true).open(&tmp)?;
+    let written = (|| {
+        file.set_permissions(path.metadata()?.permissions())?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| file)
+}
+
+/// The `id` that `parse_line` would echo for this line.
+fn line_id(line: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    v.get("prompt")?;
+    v.get("id").filter(|id| id.is_string() || id.is_number()).cloned()
+}
+
 /// Runs every non-blank line as a request and writes one record per line as results arrive.
+/// Lines whose index is in `done` are skipped.
 /// Returns whether every request succeeded. Write errors (e.g. a closed pipe) are returned.
 pub async fn run_batch(
     client: &Client,
     lines: impl IntoIterator<Item = String>,
     d: &Defaults,
     concurrency: usize,
+    done: &HashSet<usize>,
     out: &mut impl Write,
 ) -> std::io::Result<bool> {
     let mut all_ok = true;
     let mut reqs = Vec::new();
     let mut meta: Vec<(usize, Option<Value>)> = Vec::new(); // submission index -> (line index, id)
-    for (index, line) in lines.into_iter().filter(|l| !l.trim().is_empty()).enumerate() {
+    let lines = lines.into_iter().filter(|l| !l.trim().is_empty()).enumerate();
+    for (index, line) in lines.filter(|(i, _)| !done.contains(i)) {
         match parse_line(&line, d) {
             Ok((req, id)) => {
                 reqs.push(req);
@@ -224,7 +311,7 @@ mod tests {
 
     async fn run(client: &chatjimmy::Client, lines: &[&str]) -> (bool, Vec<Value>) {
         let mut out = Vec::new();
-        let ok = run_batch(client, lines.iter().map(|s| s.to_string()), &d(), 4, &mut out)
+        let ok = run_batch(client, lines.iter().map(|s| s.to_string()), &d(), 4, &HashSet::new(), &mut out)
             .await
             .unwrap();
         let recs = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -261,7 +348,7 @@ mod tests {
     #[tokio::test]
     async fn broken_pipe_stops_quietly() {
         let client = chatjimmy::Client::new().unwrap();
-        let e = run_batch(&client, [r#"{"prompt":5}"#.to_string()], &d(), 1, &mut Closed)
+        let e = run_batch(&client, [r#"{"prompt":5}"#.to_string()], &d(), 1, &HashSet::new(), &mut Closed)
             .await
             .unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
