@@ -34,7 +34,7 @@ pub async fn run(client: &Client, d: &Defaults, input: impl BufRead) -> Result<(
                 }
             }
             text => {
-                let (text, new) = context::attach(Path::new("."), text);
+                let (text, new) = context::attach(Path::new("."), text, false)?;
                 let attached = if new.is_empty() { files.clone() } else { new };
                 let system = context::with_files(&d.system_prompt, &attached);
                 history.push(Message::user(text));

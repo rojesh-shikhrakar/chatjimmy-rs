@@ -34,8 +34,8 @@ struct Cli {
 #[derive(Args)]
 struct AskArgs {
     /// Prompt to send; `-` or omitted reads it from stdin. Start it with '$ ' to get a shell
-    /// command you can edit, then run with Enter. Attach files with @, as in 'explain @main.rs'
-    /// (not in prompts read from stdin)
+    /// command you can edit, then run with Enter. Attach files with @, as in 'explain @main.rs',
+    /// or piped input with @- (neither works in prompts read from stdin)
     prompt: Option<String>,
     /// Print text as it arrives
     #[arg(long)]
@@ -122,12 +122,12 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             let opts = ask::Opts { stream, stats };
             if let Some(question) = prompt.strip_prefix("$ ") {
-                shell::run(&client, question, &defaults, stats).await?;
+                shell::run(&client, question, &defaults, stats, !piped).await?;
             } else if piped {
                 // Often code or a diff, where `@Override` must not attach a file.
                 ask::run(&client, prompt, &defaults, &opts).await?;
             } else {
-                let (prompt, files) = context::attach(Path::new("."), prompt);
+                let (prompt, files) = context::attach(Path::new("."), prompt, true)?;
                 defaults.system_prompt = context::with_files(&defaults.system_prompt, &files);
                 ask::run(&client, &prompt, &defaults, &opts).await?;
             }
