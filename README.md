@@ -63,6 +63,12 @@ Streaming retries only before the first byte; a mid-stream failure arrives as `E
 Not every overflow is an error: when a request has several messages, the server may silently drop some from the middle
 instead of replying with nothing. Keep long conversations under the limit yourself (`chatjimmy chat` does).
 
+### CLI as a library
+
+The command's features are also a Rust library, `chatjimmy_cli` (in `crates/cli`), for other tools: `context`
+(`@file` attachments), `shell`, `whole`, `chat`, `batch`, and `Defaults`. Add it with a path or git dependency on
+`crates/cli`. Functions print to stdout and stderr the way the CLI does.
+
 ## Tests
 
 ```
