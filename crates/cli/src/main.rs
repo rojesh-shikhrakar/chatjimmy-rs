@@ -1,9 +1,4 @@
-mod ask;
-mod batch;
-mod chat;
-mod context;
-mod shell;
-mod whole;
+use chatjimmy_cli::{ask, batch, chat, context, shell, whole, Defaults};
 
 use std::collections::HashSet;
 use std::io::{IsTerminal, Read, Write};
@@ -71,22 +66,6 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         resume: Option<PathBuf>,
     },
-}
-
-/// Request options shared by `ask` and `batch` (batch lines may override them).
-pub struct Defaults {
-    pub model: String,
-    pub system_prompt: String,
-    pub top_k: u32,
-}
-
-impl Defaults {
-    pub fn request(&self, prompt: &str) -> chatjimmy::ChatRequest {
-        chatjimmy::ChatRequest::new([chatjimmy::Message::user(prompt)])
-            .model(&self.model)
-            .system_prompt(&self.system_prompt)
-            .top_k(self.top_k)
-    }
 }
 
 #[tokio::main]
